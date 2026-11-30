@@ -1,0 +1,67 @@
+# AI Agents — setup guide
+
+Three automation agents and a Claude chatbot, built into ISP-Flow:
+
+| Agent | What it does |
+|---|---|
+| Invoice Tracking | Tracks every bill (not submitted, awaiting payment, part paid, overdue, paid). Daily summary. |
+| Payment Due Alerts | Every day at 09:00 IST, emails the team 2 days before a due date, on the due date, and when a bill is overdue. One email per bill per type. Failed emails are retried up to 3 times. |
+| Payment Records | Payments received vs bills, payments to ISPs, outstanding per customer, possible duplicates, daily and monthly reports. |
+| Chatbot | Floating button on every page, plus **AI Agents → AI Assistant**. Google Gemini (or Anthropic Claude) answers only from CRM data through read-only tools, checked against the user's role. |
+
+Paid, cancelled and not-yet-submitted bills never get a reminder. The agents never change amounts, statuses or payments.
+
+## 1. Connect the chatbot to Gemini (in use)
+
+1. Go to **https://aistudio.google.com**, choose **Get API key**, and create a key for the SuperLink project.
+2. **Turn on billing for that key's Google Cloud project.** The free tier allows only about 20 requests per day per model. One chat question uses 2–3 requests.
+3. Server settings file (`Web/backend/.env` locally, `/opt/isp-flow/.env` on the live server):
+   ```
+   GEMINI_API_KEY=<your key>
+   GEMINI_MODEL=gemini-3.5-flash-lite
+   ```
+4. Restart the API. **AI Agents → Settings** shows "AI chat: Configured · Google Gemini (...)".
+
+`gemini-3.5-flash-lite` answers in about 2 seconds. `gemini-3.5-flash` gives longer answers but takes 8–15 seconds per step. A quota error in the chat ("quota for this API key is used up") means the daily free limit was reached.
+
+## 1b. Or connect the chatbot to Claude
+
+1. Go to **https://console.anthropic.com** and sign in (or create an account for SuperLink).
+2. Add a payment method under **Settings → Billing**. API usage is pay-as-you-go. Set a monthly spend limit there.
+3. Open **API Keys → Create Key**, name it `isp-flow`, and copy the key (it starts with `sk-ant-`). It is shown only once.
+4. Put it in the server settings file:
+   - local / test copy: `Web/backend/.env` → `ANTHROPIC_API_KEY=sk-ant-...`
+   - live server (Docker): `/opt/isp-flow/.env` → `ANTHROPIC_API_KEY=sk-ant-...`
+5. Restart the API (Docker: `docker compose up -d api`). **AI Agents → Settings** then shows "AI chat: Configured".
+
+Keep the key secret: never commit it to GitHub or send it in chat. If it leaks, delete it in the console and create a new one.
+
+Model: `claude-opus-5-5` by default (override with `ANTHROPIC_MODEL`). Each question makes a few API calls. The chat is limited to 15 questions per user per minute.
+
+## 2. Alert emails (info@superlinkit.com)
+
+superlinkit.com mail is hosted on GreenGeeks (cPanel). Use the `info@superlinkit.com` mailbox to send:
+
+```
+SMTP_HOST=mail.superlinkit.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=info@superlinkit.com
+SMTP_PASS=<the mailbox password from cPanel → Email Accounts>
+MAIL_FROM=SuperLink ISP CRM Automation <info@superlinkit.com>
+```
+
+Who receives the alerts is set in **AI Agents → Settings** (company admin only). If `SMTP_HOST` is empty, emails are saved to `uploads/outbox/*.eml` and are not sent.
+
+## 3. Deploy to the live server
+
+1. Merge the `feature/ai-agents` branch and push to GitHub. Jenkins builds and deploys. The database migration `013_ai_agents` runs automatically on start and only **adds** 3 tables.
+2. Add the variables above to `/opt/isp-flow/.env` on the server. `docker-compose.yml` already passes them to the API.
+3. Open **AI Agents → Settings**, enter the recipients and save, then click **Run checks now** once.
+
+## Tests
+
+```
+cd Web/backend
+node --test tests/agents.test.js      # uses its own database: isp_flow_agents_test
+```

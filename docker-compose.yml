@@ -46,6 +46,20 @@ services:
       BILLING_SCHEDULER_MINUTES: ${BILLING_SCHEDULER_MINUTES:-360}
       APP_TIMEZONE: Asia/Kolkata
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      # AI agents: Claude chatbot + payment alert emails (all optional; empty = feature off / outbox only)
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      ALERT_EMAILS: ${ALERT_EMAILS:-}
+      REMINDER_HOUR: ${REMINDER_HOUR:-9}
+      AGENT_SCHEDULER_MINUTES: ${AGENT_SCHEDULER_MINUTES:-10}
     volumes:
       - uploads:/app/uploads
     expose:

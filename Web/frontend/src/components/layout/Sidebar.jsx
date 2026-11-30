@@ -2,7 +2,7 @@ import React from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { motion } from 'framer-motion';
 import {
-  LayoutDashboard, Briefcase, Compass, FileSpreadsheet, Network, Receipt, Landmark, Settings, Radio, Building2, Users, Database, History, Wifi
+  LayoutDashboard, Briefcase, Compass, FileSpreadsheet, Network, Receipt, Landmark, Settings, Radio, Building2, Users, Database, History, Wifi, Bot
 } from 'lucide-react';
 import { setActiveTab } from '../../store/slices/uiSlice';
 import { hasPerm } from '../../store/slices/authSlice';
@@ -22,6 +22,7 @@ export const TENANT_NAV = [
       { id: 'treasury', label: '5 · Payments', icon: Landmark, perm: 'treasury.view' }
     ]
   },
+  { group: 'Automation', items: [{ id: 'agents', label: 'AI Agents', icon: Bot, perm: 'billing.view' }] },
   {
     group: 'Setup',
     items: [

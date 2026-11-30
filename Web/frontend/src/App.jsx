@@ -25,6 +25,8 @@ import LiveSitesPage from './features/sites/LiveSitesPage';
 import TeamPage from './features/admin/TeamPage';
 import SettingsPage from './features/settings/pages/SettingsPage';
 import ActivityPage from './features/admin/ActivityPage';
+import AgentsPage from './features/agents/AgentsPage';
+import ChatWidget from './components/layout/ChatWidget';
 import Site360Drawer from './features/lifecycle/Site360Drawer';
 
 const PAGES = {
@@ -40,7 +42,8 @@ const PAGES = {
   masters: MastersPage,
   team: TeamPage,
   settings: SettingsPage,
-  activity: ActivityPage
+  activity: ActivityPage,
+  agents: AgentsPage
 };
 
 const Shell = () => {
@@ -79,6 +82,7 @@ const Shell = () => {
         </main>
       </div>
       <Site360Drawer />
+      <ChatWidget />
       <ChangePasswordModal open={pwOpen || Boolean(user?.must_change_password)} forced={Boolean(user?.must_change_password)} onClose={() => setPwOpen(false)} />
     </div>
   );

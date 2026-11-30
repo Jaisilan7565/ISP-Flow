@@ -4,6 +4,7 @@ const app = require('./src/app');
 const logger = require('./src/utils/logger');
 const { run: migrate } = require('./src/database/migrate');
 const { runDueCycles } = require('./src/modules/billing/billing.engine');
+const agents = require('./src/modules/agents/reminders');
 
 const start = async () => {
   await migrate(); // schema is always up to date before serving
@@ -26,6 +27,9 @@ const start = async () => {
     setTimeout(tick, 5000);
     setInterval(tick, env.billingSchedulerMinutes * 60 * 1000);
   }
+
+  // AI agents: daily payment-due alerts (09:00 Asia/Kolkata), daily invoice & payment summaries, failed-email retries
+  agents.startScheduler();
 };
 
 start().catch((e) => {

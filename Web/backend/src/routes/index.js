@@ -16,7 +16,8 @@ const MOUNTS = [
   ['/invoices', require('../modules/billing/invoice.routes'), 'Billing'],
   ['/treasury', require('../modules/treasury/treasury.routes'), 'Payments'],
   ['/documents', require('../modules/documents/documents.routes'), 'Documents'],
-  ['/dashboard', require('../modules/dashboard/dashboard.routes'), 'Dashboard']
+  ['/dashboard', require('../modules/dashboard/dashboard.routes'), 'Dashboard'],
+  ['/agents', require('../modules/agents/agents.routes'), 'AI Agents']
 ];
 for (const [path, r] of MOUNTS) router.use(path, r);
 
