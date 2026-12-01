@@ -93,8 +93,8 @@ test('4, 5, 6 · D-2 reminder, due-today alert, overdue alerts — and no remind
 
   const d2 = outbox.find((m) => m.subject.includes(`TGT/${y}/0001`));
   assert.equal(d2.to, 'accounts@superlink.test, ceo@superlink.test');
-  assert.match(d2.subject, /^Payment Due Reminder – SuperLink ISP CRM/);
-  for (const line of ['Hello Team,', 'due in two days', 'Customer Name: HDFC Bank', 'ISP Name: Bharti Airtel', `Invoice Number: TGT/${y}/0001`, 'Payment Amount (outstanding): ₹31,860', 'Remaining Days: 2 Days', 'SuperLink ISP CRM Automation']) {
+  assert.match(d2.subject, /^Payment Due Reminder – HDFC Bank – \S+ HDFC Koramangala Branch – TGT\//, 'subject names the client and the site');
+  for (const line of ['Hello Team,', 'due in two days', 'Client Name: HDFC Bank', 'HDFC Koramangala Branch','ISP Name: Bharti Airtel', `Invoice Number: TGT/${y}/0001`, 'Payment Amount (outstanding): ₹31,860', 'Remaining Days: 2 Days', 'SuperLink ISP CRM Automation']) {
     assert.ok(d2.text.includes(line), `email contains "${line}"`);
   }
   const row = await one("SELECT status, attempts, sent_at, transport FROM payment_reminders WHERE reminder_type = 'D_MINUS'");
@@ -243,4 +243,74 @@ test('Assistant without an API key fails clearly; manual reminder rules hold', a
   assert.equal(summaries.PAYMENT_RECORDS.received_today, 16520);
   assert.equal(summaries.INVOICE_TRACKING.overdue_invoices.length, 2);
   assert.ok(addDays(today(), 2));
+});
+
+test('Invoice send alerts · 7 days before renewal, repeat every 3 days, stop on Mark done or bill submission', async () => {
+  const billingEngine = require('../src/modules/billing/billing.engine');
+  const invoiceSend = require('../src/modules/agents/invoiceSend');
+  const site = async (name) => one('SELECT * FROM sites WHERE site_name = $1', [name]);
+  const mailsFor = (siteId) => query('SELECT m.send_no, m.subject, m.status FROM invoice_send_mails m JOIN invoice_send_alerts a ON a.id = m.alert_id WHERE a.site_id = $1 ORDER BY m.send_no', [siteId]).then((r) => r.rows || r);
+  const alertFor = (siteId) => one('SELECT * FROM invoice_send_alerts WHERE site_id = $1', [siteId]);
+  const run = (date) => invoiceSend.runInvoiceSendAlerts(tenantId, { trigger: 'MANUAL', date });
+
+  // ── Site A (HDFC Bank): first email exactly 7 days before the renewal ──
+  const a = await site('HDFC Koramangala Branch');
+  const renewal = billingEngine.cycleStart(a, Number(a.last_cycle_no) + 1);
+  const d0 = addDays(renewal, -7);
+  assert.equal((await run(addDays(d0, -1))).sent.filter((x) => x.site === a.code).length, 0, '8 days before: nothing yet');
+  outbox.length = 0;
+  const s1 = await run(d0);
+  assert.deepEqual(s1.sent.filter((x) => x.site === a.code).map((x) => x.email_no), [1], '7 days before: first email');
+  const m1 = outbox.find((m) => m.subject.includes(a.code));
+  assert.equal(m1.to, 'accounts@superlink.test', 'goes to the configured recipients');
+  assert.match(m1.subject, /^Invoice to send – HDFC Bank – /);
+  for (const line of ['Client Name: HDFC Bank', `Site: ${a.code} – HDFC Koramangala Branch`, 'ISP Name: Bharti Airtel', 'renews in 7 days', 'Is it done?', 'Mark done', 'sent again in 3 days', 'Expected Amount (incl. GST): ₹14,160']) {
+    assert.ok(m1.text.includes(line), `email contains "${line}"`);
+  }
+
+  // same day again, and the next two days: no new email
+  for (const d of [d0, addDays(d0, 1), addDays(d0, 2)]) await run(d);
+  assert.equal((await mailsFor(a.id)).length, 1, 'no duplicate on re-run / before 3 days');
+
+  // no response → 3 days later the 2nd email
+  const s2 = await run(addDays(d0, 3));
+  assert.deepEqual(s2.sent.filter((x) => x.site === a.code).map((x) => x.email_no), [2]);
+  const mails = await mailsFor(a.id);
+  assert.match(mails[1].subject, /^Reminder 2: Invoice not sent yet – HDFC Bank – /);
+
+  // permissions: operations cannot mark done; billing can
+  const alert = await alertFor(a.id);
+  const ops = await login('ops@techglora.local');
+  assert.equal((await api('POST', `/agents/invoice-alerts/${alert.id}/done`, ops, { note: '' })).status, 403);
+  const billing = await login('billing@techglora.local');
+  const done = await api('POST', `/agents/invoice-alerts/${alert.id}/done`, billing, { note: 'Emailed to client' });
+  assert.equal(done.status, 200);
+  assert.equal((await api('POST', `/agents/invoice-alerts/${alert.id}/done`, billing, { note: '' })).status, 404, 'already done');
+  await run(addDays(d0, 6));
+  assert.equal((await mailsFor(a.id)).length, 2, 'Mark done stops the reminders');
+  const aDone = await alertFor(a.id);
+  assert.equal(aDone.status, 'DONE'); assert.equal(aDone.done_via, 'MARKED_DONE');
+
+  // ── Site B (Apollo): recording the bill submission in the CRM closes the alert by itself ──
+  const b = await site('Apollo Anna Nagar Store');
+  const rb = billingEngine.cycleStart(b, Number(b.last_cycle_no) + 1);
+  await run(addDays(rb, -7));
+  assert.equal((await mailsFor(b.id)).length, 1);
+  const raised = await api('POST', `/invoices/sites/${b.id}/next-cycle`, billing);
+  assert.equal(raised.status, 201, raised.message);
+  const sub = await api('POST', `/invoices/${raised.data.id}/submission`, billing, { submissionMode: 'EMAIL', submissionDate: today() });
+  assert.equal(sub.status, 200, sub.message);
+  const s3 = await run(addDays(rb, -4));
+  assert.ok(s3.closed.some((x) => x.site === b.code && x.via === 'INVOICE_SUBMITTED'));
+  assert.equal((await mailsFor(b.id)).length, 1, 'no more emails after the submission');
+
+  // list API for the screen, and the email preview
+  const list = await api('GET', '/agents/invoice-alerts', billing);
+  assert.equal(list.status, 200);
+  assert.ok(list.data.find((x) => x.site_code === a.code && x.status === 'DONE' && x.done_by_name));
+  const emails = await api('GET', `/agents/invoice-alerts/${alert.id}/emails`, billing);
+  assert.equal(emails.data.length, 2);
+  // settings: invoice send defaults
+  const st = await api('GET', '/agents/settings', billing);
+  assert.equal(st.data.invoice_send_days_before, 7); assert.equal(st.data.invoice_send_repeat_days, 3);
 });

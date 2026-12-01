@@ -1,7 +1,7 @@
 /**
  * Agent 2 — Payment Date Tracking & Email Alert Agent.
  *
- * Daily (09:00 Asia/Kolkata by default) for every active company:
+ * Daily (07:00 Asia/Kolkata by default) for every active company:
  *   • D-N  — open invoices due exactly N days from today (N = 2 unless changed in settings)
  *   • DUE_TODAY — open invoices due today
  *   • OVERDUE   — open invoices past their due date (one alert per invoice + due date)
@@ -25,7 +25,8 @@ const OPEN = ['SUBMITTED', 'PARTIALLY_PAID'];
 
 const getSettings = async (tenantId) => {
   const s = await db.one('SELECT * FROM agent_settings WHERE tenant_id = $1', [tenantId]);
-  return s || { tenant_id: tenantId, reminder_emails: '', reminders_enabled: true, overdue_alerts_enabled: true, reminder_days_before: 2 };
+  return s || { tenant_id: tenantId, reminder_emails: '', reminders_enabled: true, overdue_alerts_enabled: true, reminder_days_before: 2,
+    invoice_send_enabled: true, invoice_send_days_before: 7, invoice_send_repeat_days: 3 };
 };
 
 const parseEmails = (s) => [...new Set(String(s || '').split(/[,;\s]+/).map((e) => e.trim().toLowerCase()).filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)))];
@@ -51,9 +52,10 @@ const remainingText = (days) => (days > 1 ? `${days} Days` : days === 1 ? '1 Day
 
 /** Email text — follows the template agreed in the brief */
 const compose = (type, inv, daysToDue) => {
-  const subject = type === 'OVERDUE' ? `Payment Overdue Alert – SuperLink ISP CRM – ${inv.invoice_number}`
-    : type === 'DUE_TODAY' ? `Payment Due Today – SuperLink ISP CRM – ${inv.invoice_number}`
-      : `Payment Due Reminder – SuperLink ISP CRM – ${inv.invoice_number}`;
+  const who = `${inv.customer_name} – ${inv.site_code} ${inv.site_name}`;
+  const subject = type === 'OVERDUE' ? `Payment Overdue Alert – ${who} – ${inv.invoice_number}`
+    : type === 'DUE_TODAY' ? `Payment Due Today – ${who} – ${inv.invoice_number}`
+      : `Payment Due Reminder – ${who} – ${inv.invoice_number}`;
   const intro = type === 'OVERDUE' ? `This is an automated alert that the following payment is overdue by ${Math.abs(daysToDue)} day${Math.abs(daysToDue) === 1 ? '' : 's'}.`
     : type === 'DUE_TODAY' ? 'This is an automated reminder that the following payment is due today.'
       : type === 'MANUAL' ? 'This is a reminder (sent on request) for the following payment.'
@@ -63,16 +65,16 @@ const compose = (type, inv, daysToDue) => {
     '',
     intro,
     '',
-    `Customer Name: ${inv.customer_name}`,
-    `ISP Name: ${inv.isp_name || '—'}`,
+    `Client Name: ${inv.customer_name}`,
     `Site: ${inv.site_code} – ${inv.site_name}`,
+    `ISP Name: ${inv.isp_name || '—'}`,
     `Invoice Number: ${inv.invoice_number}`,
     `Invoice Amount: ${inr(inv.total_amount)}`,
     `Payment Amount (outstanding): ${inr(round2(inv.outstanding))}`,
     `Payment Due Date: ${dmy(inv.due_date)}`,
     `Remaining Days: ${remainingText(daysToDue)}`,
     '',
-    type === 'OVERDUE' ? 'Please follow up with the customer on this payment immediately.' : 'Please process or follow up on this payment before the due date.',
+    type === 'OVERDUE' ? 'Please follow up with the client on this payment immediately.' : 'Please process or follow up on this payment before the due date.',
     '',
     'Regards,',
     'SuperLink ISP CRM Automation'
@@ -227,7 +229,7 @@ let busy = false;
 const tick = async () => {
   if (busy) return; busy = true;
   try {
-    const hour = Number(process.env.REMINDER_HOUR ?? 9);
+    const hour = Number(process.env.REMINDER_HOUR || 7);
     const tenants = await db.many("SELECT id FROM tenants WHERE status = 'ACTIVE'");
     for (const t of tenants) {
       if (istHour() >= hour) {
@@ -235,11 +237,15 @@ const tick = async () => {
         if (!done) {
           const s = await runDueAlerts(t.id, { trigger: 'SCHEDULER' });
           if (s.sent.length || s.failed.length) logger.info(`Payment alerts for tenant ${t.id}: ${s.sent.length} sent, ${s.failed.length} failed`);
+          const inv = await require('./invoiceSend').runInvoiceSendAlerts(t.id, { trigger: 'SCHEDULER' })
+            .catch((e) => { logger.error(`Invoice send alerts for tenant ${t.id} failed: ${e.message}`); return null; });
+          if (inv && (inv.sent.length || inv.failed.length)) logger.info(`Invoice send alerts for tenant ${t.id}: ${inv.sent.length} sent, ${inv.failed.length} failed`);
           await runDailySummaries(t.id, { trigger: 'SCHEDULER' });
           continue;
         }
       }
       await retryFailed(t.id);
+      await require('./invoiceSend').retryFailed(t.id);
     }
   } catch (e) {
     logger.error(`Agent scheduler failed: ${e.message}`);

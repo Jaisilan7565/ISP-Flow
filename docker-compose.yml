@@ -58,7 +58,7 @@ services:
       SMTP_PASS: ${SMTP_PASS:-}
       MAIL_FROM: ${MAIL_FROM:-}
       ALERT_EMAILS: ${ALERT_EMAILS:-}
-      REMINDER_HOUR: ${REMINDER_HOUR:-9}
+      REMINDER_HOUR: ${REMINDER_HOUR:-7}
       AGENT_SCHEDULER_MINUTES: ${AGENT_SCHEDULER_MINUTES:-10}
     volumes:
       - uploads:/app/uploads

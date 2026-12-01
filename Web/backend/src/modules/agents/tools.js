@@ -59,6 +59,13 @@ const TOOLS = [
     input_schema: obj({ invoice_number: { type: 'string' } }, ['invoice_number']),
     run: (ctx, i) => reminders.sendManualReminder(ctx.tenantId, { invoiceNumber: i.invoice_number, userId: ctx.user.id, triggeredBy: 'ASSISTANT' })
   },
+  // ── Agent 4: Invoice Send Alerts ──
+  {
+    agent: 'INVOICE_SEND_ALERTS', perm: 'billing.view', name: 'get_invoice_send_alerts',
+    description: 'Renewal invoices that must be sent to clients. An alert opens 7 days before a site renewal and the team is emailed again every 3 days until it is done (the bill submission is recorded, or someone clicks Mark done). Returns site, client, renewal date, days to renewal, emails sent, next email date, invoice number/status and how it was closed. status: OPEN (not sent yet), DONE, CLOSED (site disconnected).',
+    input_schema: obj({ status: { type: 'string', enum: ['OPEN', 'DONE', 'CLOSED'] }, limit: { type: 'integer', minimum: 1, maximum: 200 } }),
+    run: (ctx, i) => require('./invoiceSend').list(ctx.tenantId, { status: i.status, limit: i.limit })
+  },
   // ── Agent 3: Payment Records ──
   {
     agent: 'PAYMENT_RECORDS', perm: 'billing.view', name: 'get_payment_records',

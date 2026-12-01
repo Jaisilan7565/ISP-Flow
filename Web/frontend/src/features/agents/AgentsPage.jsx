@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { motion } from 'framer-motion';
-import { Send, Play, RotateCcw, Receipt, BellRing, Wallet, Sparkles, Loader2, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { Send, Play, RotateCcw, Receipt, BellRing, Wallet, Sparkles, Loader2, AlertTriangle, CheckCircle2, FileClock } from 'lucide-react';
 import { page, rise, list } from '../../utils/motion';
 import { Button, Card, CardTitle, Status, StatusBadge } from '../../components/common/ui';
 import PageHeader from '../../components/common/PageHeader';
@@ -15,8 +15,9 @@ import { formatCurrency, formatDate, formatDateTime } from '../../utils/formatte
 
 const AGENTS = {
   INVOICE_TRACKING: { label: 'Invoice Tracking Agent', icon: Receipt, blurb: 'Tracks every bill: pending, part paid, overdue, paid. Daily invoice summary.' },
-  PAYMENT_DUE_ALERTS: { label: 'Payment Due Alert Agent', icon: BellRing, blurb: 'Checks due dates every day at 9 AM IST and emails the team 2 days before, on the due day and when overdue.' },
-  PAYMENT_RECORDS: { label: 'Payment Record Agent', icon: Wallet, blurb: 'Matches payments received with bills, tracks payments to ISPs, flags possible duplicates.' }
+  PAYMENT_DUE_ALERTS: { label: 'Payment Due Alert Agent', icon: BellRing, blurb: 'Checks due dates every day at 7 AM IST and emails the team 2 days before, on the due day and when overdue.' },
+  PAYMENT_RECORDS: { label: 'Payment Record Agent', icon: Wallet, blurb: 'Matches payments received with bills, tracks payments to ISPs, flags possible duplicates.' },
+  INVOICE_SEND_ALERTS: { label: 'Invoice Send Alert Agent', icon: FileClock, blurb: 'Emails the team 7 days before each site renewal to send the invoice to the client, and again every 3 days until it is marked done.' }
 };
 
 const TRACK_TONE = { NOT_SUBMITTED: 'warn', PENDING_PAYMENT: 'info', PARTIALLY_PAID: 'warn', OVERDUE: 'bad', PAID: 'good', CANCELLED: 'off' };
@@ -54,7 +55,7 @@ const Overview = ({ ov, onOpenEmail }) => {
         <Stat label="Alert emails" value={ov.reminders.sent} hint={`${ov.reminders.sent_today} today · ${ov.reminders.failed} failed`} tone={ov.reminders.failed ? 'bad' : undefined} />
       </motion.div>
 
-      <div className="grid gap-3 lg:grid-cols-3">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         {Object.entries(AGENTS).map(([key, a]) => {
           const r = runs[key]; const Icon = a.icon;
           return (
@@ -75,6 +76,20 @@ const Overview = ({ ov, onOpenEmail }) => {
           );
         })}
       </div>
+
+      <Card>
+        <CardTitle>Renewal invoices to send to clients</CardTitle>
+        <p className="mt-1 text-[12.5px] text-muted">Open alerts: the team is emailed again every few days until the bill submission is recorded or someone clicks Mark done (Invoice send alerts tab).</p>
+        <div className="mt-3">
+          <Table rowKey="id" empty="No renewal invoices waiting to be sent" rows={ov.invoice_alerts_open || []} columns={[
+            { key: 'client_name', label: 'Client', render: (r) => <span className="font-medium text-ink">{r.client_name}</span> },
+            { key: 'site_code', label: 'Site', render: (r) => <span>{r.site_code}<span className="block text-[11px] text-subtle">{r.site_name}</span></span> },
+            { key: 'renewal_date', label: 'Renewal', render: (r) => <span>{formatDate(r.renewal_date)} <span className={`text-[12px] ${r.days_to_renewal < 0 ? 'text-[#C0283C]' : 'text-subtle'}`}>({dueText(r.days_to_renewal)})</span></span> },
+            { key: 'emails_sent', label: 'Emails sent' },
+            { key: 'next_send_on', label: 'Next email', render: (r) => formatDate(r.next_send_on) }
+          ]} />
+        </div>
+      </Card>
 
       <Card>
         <CardTitle>Upcoming & overdue payments</CardTitle>
@@ -147,7 +162,7 @@ const Markdown = ({ text }) => {
 const SUGGESTIONS = [
   'Show all pending invoices', 'Show overdue invoices', 'Which customers have unpaid invoices?', "Show this month's invoice summary",
   'What is the total outstanding invoice amount?', "Show today's received payments", 'Show payments made to ISPs this month',
-  'Compare invoices with received payments', 'Show the payment history of HDFC Bank', "Generate this month's payment report"
+  'Compare invoices with received payments', 'Show the payment history of HDFC Bank', "Generate this month's payment report", 'Which renewal invoices are not sent to clients yet?'
 ];
 
 export const Assistant = ({ configured, compact = false }) => {
@@ -276,6 +291,72 @@ const EmailPreview = ({ id, onClose }) => {
   );
 };
 
+// ─────────────────────────── Invoice send alerts ───────────────────────────
+
+const ALERT_STATE = { OPEN: ['Not sent yet', 'warn'], DONE: ['Done', 'good'], CLOSED: ['Closed', 'off'] };
+const DONE_VIA = { INVOICE_SUBMITTED: 'Bill submission recorded', MARKED_DONE: 'Marked done', SITE_DISCONNECTED: 'Site disconnected' };
+
+const InvoiceSendAlerts = () => {
+  const user = useSelector((s) => s.auth.user);
+  const [filter, setFilter] = useState('OPEN');
+  const [openId, setOpenId] = useState(null);
+  const { data, isLoading, error } = useApi('/agents/invoice-alerts');
+  const done = useAction((id) => post(`/agents/invoice-alerts/${id}/done`, { note: '' }));
+  if (isLoading) return <Loading />;
+  if (error) return <ErrorBox error={error} />;
+  const rows = data.filter((a) => filter === 'ALL' || a.status === filter);
+  const count = (st) => data.filter((a) => a.status === st).length;
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <CardTitle>Invoice send alerts</CardTitle>
+          <p className="mt-1 max-w-3xl text-[12.5px] text-muted">7 days before each site renewal the team is asked to send the invoice to the client. With no update, the email is repeated every 3 days. It stops when the bill submission is recorded in Billing, or when you click Mark done.</p>
+        </div>
+        <PillTabs size="sm" value={filter} onChange={setFilter} options={[{ id: 'OPEN', label: 'Not sent yet', count: count('OPEN') }, { id: 'DONE', label: 'Done', count: count('DONE') }, { id: 'ALL', label: 'All', count: data.length }]} />
+      </div>
+      <div className="mt-3">
+        <Table rowKey="id" empty="Nothing here" rows={rows} onRowClick={(r) => setOpenId(r.id)} columns={[
+          { key: 'client_name', label: 'Client', render: (r) => <span className="font-medium text-ink">{r.client_name}</span> },
+          { key: 'site_code', label: 'Site', render: (r) => <span>{r.site_code}<span className="block text-[11px] text-subtle">{r.site_name}</span></span> },
+          { key: 'renewal_date', label: 'Renewal', render: (r) => <span>{formatDate(r.renewal_date)}{r.status === 'OPEN' && <span className={`block text-[11px] ${r.days_to_renewal < 0 ? 'text-[#C0283C]' : 'text-subtle'}`}>{dueText(r.days_to_renewal)}</span>}</span> },
+          { key: 'invoice_number', label: 'Invoice', render: (r) => r.invoice_number || <span className="text-subtle">Not created yet</span> },
+          { key: 'emails_sent', label: 'Emails', render: (r) => <span>{r.emails_sent}{r.next_send_on && <span className="block text-[11px] text-subtle">next {formatDate(r.next_send_on)}</span>}</span> },
+          { key: 'status', label: 'Status', render: (r) => (
+            <div className="space-y-1">
+              <StatusBadge tone={ALERT_STATE[r.status][1]}>{ALERT_STATE[r.status][0]}</StatusBadge>
+              {r.done_via && <p className="max-w-[220px] text-[11px] text-subtle">{DONE_VIA[r.done_via]}{r.done_by_name ? ` by ${r.done_by_name}` : ''}{r.done_note ? ` · ${r.done_note}` : ''}</p>}
+            </div>
+          ) },
+          ...(hasPerm(user, 'billing.manage') ? [{ key: 'done', label: '', render: (r) => r.status === 'OPEN' && (
+            <Button size="sm" variant="outline" disabled={done.isPending} title="The invoice has been sent to the client — stop the reminders" onClick={(e) => { e.stopPropagation(); done.mutate(r.id); }}><CheckCircle2 className="h-3.5 w-3.5" /> Mark done</Button>
+          ) }] : [])
+        ]} />
+      </div>
+      <InvoiceAlertEmails id={openId} onClose={() => setOpenId(null)} />
+    </Card>
+  );
+};
+
+const InvoiceAlertEmails = ({ id, onClose }) => {
+  const { data, isLoading, error } = useApi(id ? `/agents/invoice-alerts/${id}/emails` : null);
+  return (
+    <Modal open={Boolean(id)} onClose={onClose} title="Invoice send alert emails" width="max-w-[620px]">
+      {isLoading && <Loading />}
+      {error && <ErrorBox error={error} />}
+      {data && !data.length && <p className="text-sm text-muted">No email sent for this alert yet.</p>}
+      {data && data.map((m) => (
+        <div key={m.id} className="mb-4 space-y-2">
+          <KV items={[['Email', `#${m.send_no} · ${formatDate(m.send_on)}`], ['To', m.recipients], ['Delivery', m.status === 'SENT' && m.transport === 'OUTBOX' ? 'Saved to server outbox (SMTP not set up)' : m.status]]} />
+          <p className="text-sm font-semibold text-ink">{m.subject}</p>
+          <pre className="whitespace-pre-wrap rounded-xl bg-brand-50/60 p-4 font-sans text-[13px] leading-relaxed text-ink-2">{m.body}</pre>
+          {m.last_error && <ErrorBox error={m.last_error} />}
+        </div>
+      ))}
+    </Modal>
+  );
+};
+
 // ─────────────────────────── Invoices & payments ───────────────────────────
 
 const InvoicesAndPayments = () => {
@@ -379,15 +460,16 @@ const Settings = () => {
   const canEdit = hasPerm(user, 'settings.manage');
   const { data, isLoading, error } = useApi('/agents/settings');
   const [form, setForm] = useState(null);
-  useEffect(() => { if (data) setForm({ reminderEmails: data.reminder_emails, remindersEnabled: data.reminders_enabled, overdueAlertsEnabled: data.overdue_alerts_enabled, reminderDaysBefore: data.reminder_days_before }); }, [data]);
+  useEffect(() => { if (data) setForm({ reminderEmails: data.reminder_emails, remindersEnabled: data.reminders_enabled, overdueAlertsEnabled: data.overdue_alerts_enabled, reminderDaysBefore: data.reminder_days_before,
+    invoiceSendEnabled: data.invoice_send_enabled ?? true, invoiceSendDaysBefore: data.invoice_send_days_before ?? 7, invoiceSendRepeatDays: data.invoice_send_repeat_days ?? 3 }); }, [data]);
   const save = useAction((b) => put('/agents/settings', b));
   if (isLoading || !form) return <Loading />;
   if (error) return <ErrorBox error={error} />;
   return (
     <Card className="max-w-2xl">
-      <CardTitle>Payment alert settings</CardTitle>
-      <p className="mt-1 text-[12.5px] text-muted">The daily check runs at 9:00 AM India time. Alerts go only to these company addresses — never to customers.</p>
-      <form className="mt-4 space-y-4" onSubmit={(e) => { e.preventDefault(); save.mutate({ ...form, reminderDaysBefore: Number(form.reminderDaysBefore) }); }}>
+      <CardTitle>Alert settings</CardTitle>
+      <p className="mt-1 text-[12.5px] text-muted">The agents run every day at 7:00 AM India time. Alerts go only to these company addresses — never to clients.</p>
+      <form className="mt-4 space-y-4" onSubmit={(e) => { e.preventDefault(); save.mutate({ ...form, reminderDaysBefore: Number(form.reminderDaysBefore), invoiceSendDaysBefore: Number(form.invoiceSendDaysBefore), invoiceSendRepeatDays: Number(form.invoiceSendRepeatDays) }); }}>
         <Field label="Alert email recipients" hint={`Separate with commas. ${data.effective_recipients.length && !form.reminderEmails ? `Using company contact: ${data.effective_recipients.join(', ')}` : ''}`}>
           <input className={inputClass} value={form.reminderEmails} disabled={!canEdit} onChange={(e) => setForm({ ...form, reminderEmails: e.target.value })} placeholder="accounts@superlink.in, owner@superlink.in" />
         </Field>
@@ -396,6 +478,18 @@ const Settings = () => {
         </Field>
         <label className="flex items-center gap-2 text-sm text-ink-2"><input type="checkbox" checked={form.remindersEnabled} disabled={!canEdit} onChange={(e) => setForm({ ...form, remindersEnabled: e.target.checked })} /> Send payment due reminders</label>
         <label className="flex items-center gap-2 text-sm text-ink-2"><input type="checkbox" checked={form.overdueAlertsEnabled} disabled={!canEdit} onChange={(e) => setForm({ ...form, overdueAlertsEnabled: e.target.checked })} /> Send overdue payment alerts</label>
+        <div className="border-t border-line pt-4">
+          <p className="text-sm font-semibold text-ink">Invoice send alerts (renewals)</p>
+          <div className="mt-3 flex flex-wrap gap-4">
+            <Field label="First email, days before renewal" hint="Default 7">
+              <input type="number" min={1} max={30} className={`${inputClass} max-w-[120px]`} value={form.invoiceSendDaysBefore} disabled={!canEdit} onChange={(e) => setForm({ ...form, invoiceSendDaysBefore: e.target.value })} />
+            </Field>
+            <Field label="Repeat every (days) until done" hint="Default 3">
+              <input type="number" min={1} max={15} className={`${inputClass} max-w-[120px]`} value={form.invoiceSendRepeatDays} disabled={!canEdit} onChange={(e) => setForm({ ...form, invoiceSendRepeatDays: e.target.value })} />
+            </Field>
+          </div>
+          <label className="mt-2 flex items-center gap-2 text-sm text-ink-2"><input type="checkbox" checked={form.invoiceSendEnabled} disabled={!canEdit} onChange={(e) => setForm({ ...form, invoiceSendEnabled: e.target.checked })} /> Send invoice send alerts</label>
+        </div>
         <KV items={[['Email server (SMTP)', data.smtp_configured ? 'Configured' : 'Not configured — emails saved to server outbox'], ['AI chat', data.assistant_configured ? `Configured · ${data.assistant_provider}` : 'Not configured (GEMINI_API_KEY or ANTHROPIC_API_KEY)']]} />
         {canEdit ? <div className="flex justify-end"><Button type="submit" disabled={save.isPending}>{save.isPending && <Loader2 className="h-4 w-4 animate-spin" />} Save settings</Button></div>
           : <NextStep>Only the company admin can change alert settings.</NextStep>}
@@ -406,7 +500,7 @@ const Settings = () => {
 
 // ─────────────────────────── Page ───────────────────────────
 
-const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'assistant', label: 'AI Assistant' }, { id: 'tracking', label: 'Invoices & Payments' }, { id: 'alerts', label: 'Email history' }, { id: 'settings', label: 'Settings' }];
+const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'assistant', label: 'AI Assistant' }, { id: 'tracking', label: 'Invoices & Payments' }, { id: 'invoice-alerts', label: 'Invoice send alerts' }, { id: 'alerts', label: 'Email history' }, { id: 'settings', label: 'Settings' }];
 
 export const AgentsPage = () => {
   const user = useSelector((s) => s.auth.user);
@@ -416,12 +510,13 @@ export const AgentsPage = () => {
   const run = useAction(() => post('/agents/reminders/run'));
   return (
     <motion.div variants={page} initial="hidden" animate="visible" exit="exit" className="space-y-4">
-      <PageHeader title="AI Agents" subtitle="Invoice tracking · payment due alerts · payment records — automated on your CRM data"
+      <PageHeader title="AI Agents" subtitle="Invoice tracking · payment due alerts · payment records · invoice send alerts — automated on your CRM data, daily at 7 AM"
         actions={hasPerm(user, 'billing.manage') && <Button variant="outline" disabled={run.isPending} onClick={() => run.mutate()}>{run.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Run checks now</Button>} />
       <PillTabs options={TABS} value={tab} onChange={setTab} />
       {tab === 'overview' && (ov.isLoading ? <Loading /> : ov.error ? <ErrorBox error={ov.error} /> : <Overview ov={ov.data} onOpenEmail={setEmailId} />)}
       {tab === 'assistant' && <Assistant configured={ov.data?.assistant_configured} />}
       {tab === 'tracking' && <InvoicesAndPayments />}
+      {tab === 'invoice-alerts' && <InvoiceSendAlerts />}
       {tab === 'alerts' && <RecentAlerts onOpen={setEmailId} />}
       {tab === 'settings' && <Settings />}
       <EmailPreview id={emailId} onClose={() => setEmailId(null)} />

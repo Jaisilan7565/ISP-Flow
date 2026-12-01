@@ -1,15 +1,16 @@
 # AI Agents — setup guide
 
-Three automation agents and a Claude chatbot, built into ISP-Flow:
+Four automation agents and an AI chatbot, built into ISP-Flow. All agents run every day at **07:00 IST** (`REMINDER_HOUR=7`).
 
 | Agent | What it does |
 |---|---|
 | Invoice Tracking | Tracks every bill (not submitted, awaiting payment, part paid, overdue, paid). Daily summary. |
-| Payment Due Alerts | Every day at 09:00 IST, emails the team 2 days before a due date, on the due date, and when a bill is overdue. One email per bill per type. Failed emails are retried up to 3 times. |
+| Payment Due Alerts | Every day at 07:00 IST, emails the team 2 days before a due date, on the due date, and when a bill is overdue. One email per bill per type. Failed emails are retried up to 3 times. |
 | Payment Records | Payments received vs bills, payments to ISPs, outstanding per customer, possible duplicates, daily and monthly reports. |
+| Invoice Send Alerts | 7 days before each site renewal, emails the team to send the renewal invoice to the client. With no response, it emails again every 3 days. It stops when the bill submission is recorded in Billing, or someone clicks **Mark done** (AI Agents → Invoice send alerts). Days are changeable in Settings. |
 | Chatbot | Floating button on every page, plus **AI Agents → AI Assistant**. Google Gemini (or Anthropic Claude) answers only from CRM data through read-only tools, checked against the user's role. |
 
-Paid, cancelled and not-yet-submitted bills never get a reminder. The agents never change amounts, statuses or payments.
+Every alert email names the **client** and the **site** in the subject and the body. Paid, cancelled and not-yet-submitted bills never get a payment reminder. The agents never change amounts, statuses or payments.
 
 ## 1. Connect the chatbot to Gemini (in use)
 
@@ -56,7 +57,7 @@ Who receives the alerts is set in **AI Agents → Settings** (company admin only
 ## 3. Deploy to the live server
 
 1. Merge the `feature/ai-agents` branch and push to GitHub. Jenkins builds and deploys. The database migration `013_ai_agents` runs automatically on start and only **adds** 3 tables.
-2. Add the variables above to `/opt/isp-flow/.env` on the server. `docker-compose.yml` already passes them to the API.
+2. Add the variables above to `/opt/isp-flow/.env` on the server (migration `014_invoice_send_alerts` also runs automatically and only adds 2 tables). `PUBLIC_URL` (already set for the live CRM) is the link shown in the emails. `docker-compose.yml` already passes them to the API.
 3. Open **AI Agents → Settings**, enter the recipients and save, then click **Run checks now** once.
 
 ## Tests
