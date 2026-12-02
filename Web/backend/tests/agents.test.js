@@ -314,3 +314,76 @@ test('Invoice send alerts · 7 days before renewal, repeat every 3 days, stop on
   const st = await api('GET', '/agents/settings', billing);
   assert.equal(st.data.invoice_send_days_before, 7); assert.equal(st.data.invoice_send_repeat_days, 3);
 });
+
+test('Scheduler · a crashed run is tried again, a finished one is not, adding a recipient re-runs the same day', async () => {
+  const now = today();
+  await query("DELETE FROM agent_runs WHERE trigger = 'SCHEDULER'");
+  const addRun = (agent, date, status, summary, startedAgo = '1 hour') => query(
+    `INSERT INTO agent_runs (tenant_id, agent, trigger, run_date, status, summary, started_at, finished_at)
+     VALUES ($1,$2,'SCHEDULER',$3,$4,$5, NOW() - $6::interval, NOW())`, [tenantId, agent, date, status, summary ? JSON.stringify(summary) : null, startedAgo]);
+
+  // a run that crashed (no summary) does not block the day
+  await addRun('PAYMENT_DUE_ALERTS', now, 'FAILED', null);
+  assert.equal(await reminders.scheduledRunDone(tenantId, 'PAYMENT_DUE_ALERTS', now), false);
+  await reminders.tickTenant(tenantId, 0);
+  for (const agent of ['PAYMENT_DUE_ALERTS', 'INVOICE_SEND_ALERTS', 'INVOICE_TRACKING']) {
+    assert.equal(await reminders.scheduledRunDone(tenantId, agent, now), true, `${agent} done after the tick`);
+  }
+  const before = (await one("SELECT COUNT(*)::int AS n FROM agent_runs WHERE trigger = 'SCHEDULER'")).n;
+  await reminders.tickTenant(tenantId, 0);
+  assert.equal((await one("SELECT COUNT(*)::int AS n FROM agent_runs WHERE trigger = 'SCHEDULER'")).n, before, 'not run twice in a day');
+
+  // a job that keeps crashing is given up for the day after 3 tries
+  for (let i = 0; i < 3; i += 1) await addRun('PAYMENT_DUE_ALERTS', '2000-01-01', 'FAILED', null);
+  assert.equal(await reminders.scheduledRunDone(tenantId, 'PAYMENT_DUE_ALERTS', '2000-01-01'), true);
+
+  // no recipient: stays done until the settings are saved after that run
+  await addRun('INVOICE_SEND_ALERTS', '2000-01-02', 'FAILED', { no_recipients: true });
+  await query("UPDATE agent_settings SET updated_at = NOW() - INTERVAL '2 hours' WHERE tenant_id = $1", [tenantId]);
+  assert.equal(await reminders.scheduledRunDone(tenantId, 'INVOICE_SEND_ALERTS', '2000-01-02'), true);
+  await query('UPDATE agent_settings SET updated_at = NOW() WHERE tenant_id = $1', [tenantId]);
+  assert.equal(await reminders.scheduledRunDone(tenantId, 'INVOICE_SEND_ALERTS', '2000-01-02'), false, 'recipient added → run again');
+});
+
+test('Invoice send alerts · a failed email from an earlier day is not retried (the daily run sends a fresh one)', async () => {
+  const invoiceSend = require('../src/modules/agents/invoiceSend');
+  const s = await one("SELECT id, tenant_id FROM sites WHERE site_name = 'HDFC Koramangala Branch'");
+  const alert = await one(`INSERT INTO invoice_send_alerts (tenant_id, site_id, cycle_no, renewal_date, next_send_on)
+                           VALUES ($1,$2,99,$3,$3) RETURNING id`, [tenantId, s.id, addDays(today(), 5)]);
+  const mail = await one(`INSERT INTO invoice_send_mails (tenant_id, alert_id, send_no, send_on, recipients, subject, body, status, attempts, updated_at)
+                          VALUES ($1,$2,1,$3,'accounts@superlink.test','s','b','FAILED',1, NOW() - INTERVAL '1 day') RETURNING id`, [tenantId, alert.id, addDays(today(), -1)]);
+  outbox.length = 0;
+  assert.equal((await invoiceSend.retryFailed(tenantId)).length, 0, "yesterday's failed email is not resent");
+  await query('UPDATE invoice_send_mails SET send_on = $2 WHERE id = $1', [mail.id, today()]);
+  const r = await invoiceSend.retryFailed(tenantId);
+  assert.equal(r.length, 1); assert.equal(r[0].ok, true, "today's failed email is retried");
+  await query("UPDATE invoice_send_alerts SET status = 'CLOSED' WHERE id = $1", [alert.id]);
+});
+
+test('Manual reminder · a double click sends one email', async () => {
+  const y = await fy();
+  outbox.length = 0;
+  // a slow mail server keeps the first send in progress while the second click arrives
+  mailer.setSender(async (m) => { await new Promise((r) => { setTimeout(r, 300); }); return okSender(m); });
+  const send = () => reminders.sendManualReminder(tenantId, { invoiceNumber: `TGT/${y}/0001`, userId: null });
+  const first = send();
+  await new Promise((r) => { setTimeout(r, 100); });
+  const both = await Promise.all([first, send()]);
+  mailer.setSender(okSender);
+  assert.equal(both.filter((r) => r.ok).length, 1);
+  assert.equal(outbox.length, 1);
+});
+
+// keep this test last: it deletes the company's data
+test('Clear all company data works with the agent tables and keeps the alert settings', async () => {
+  const admin = await login('admin@techglora.local');
+  const { name } = await one('SELECT name FROM tenants WHERE id = $1', [tenantId]);
+  const before = await one('SELECT reminder_emails FROM agent_settings WHERE tenant_id = $1', [tenantId]);
+  const r = await api('POST', '/admin/data/clear', admin, { confirmName: name, password: 'Demo@1234' });
+  assert.equal(r.status, 200, r.message);
+  for (const t of ['payment_reminders', 'agent_runs', 'invoice_send_mails', 'invoice_send_alerts', 'invoices']) {
+    assert.equal((await one(`SELECT COUNT(*)::int AS n FROM ${t} WHERE tenant_id = $1`, [tenantId])).n, 0, `${t} cleared`);
+  }
+  const after = await one('SELECT reminder_emails FROM agent_settings WHERE tenant_id = $1', [tenantId]);
+  assert.equal(after?.reminder_emails, before.reminder_emails, 'alert recipients kept');
+});

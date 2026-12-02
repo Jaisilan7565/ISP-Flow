@@ -174,19 +174,30 @@ const runDueAlerts = async (tenantId, { trigger = 'SCHEDULER', userId = null } =
   }
 };
 
+/** Invoices with a manual reminder being sent right now (the API runs as one process), so a double click sends once */
+const manualInFlight = new Set();
+
 /** Reminder sent on request (from the AI assistant or the Alerts screen). At most one per invoice per day. */
 const sendManualReminder = async (tenantId, { invoiceNumber, userId, triggeredBy = 'MANUAL' }) => {
   const inv = await db.one(`${INVOICE_SQL} WHERE i.tenant_id = $1 AND i.invoice_number = $2`, [tenantId, invoiceNumber]);
   if (!inv) return { ok: false, error: `Invoice ${invoiceNumber} not found` };
   if (!OPEN.includes(inv.status) || round2(inv.outstanding) <= 0) return { ok: false, error: `${invoiceNumber} is ${inv.status.replace('_', ' ').toLowerCase()} — no reminder needed` };
   if (!inv.due_date) return { ok: false, error: `${invoiceNumber} has no due date yet` };
-  const already = await db.one(`SELECT id FROM payment_reminders WHERE invoice_id = $1 AND reminder_type = 'MANUAL' AND created_at::date = $2::date AND status = 'SENT'`, [inv.id, today()]);
-  if (already) return { ok: false, error: `A reminder for ${invoiceNumber} was already sent today` };
-  const recipients = await recipientsFor(tenantId, await getSettings(tenantId));
-  if (!recipients.length) return { ok: false, error: 'No alert recipient configured — set one in AI Agents → Settings' };
-  const row = await claim({ tenantId, inv, type: 'MANUAL', recipients, triggeredBy, userId, daysToDue: daysBetween(today(), inv.due_date) });
-  const r = await deliver(row, tenantId);
-  return r.ok ? { ok: true, invoice: invoiceNumber, recipients, transport: r.transport } : { ok: false, error: r.error };
+  if (manualInFlight.has(inv.id)) return { ok: false, error: `A reminder for ${invoiceNumber} is being sent right now` };
+  manualInFlight.add(inv.id);
+  try {
+    const already = await db.one(
+      `SELECT id FROM payment_reminders WHERE invoice_id = $1 AND reminder_type = 'MANUAL' AND status IN ('SENT','PENDING')
+          AND (created_at AT TIME ZONE $3)::date = $2::date LIMIT 1`, [inv.id, today(), TIMEZONE]);
+    if (already) return { ok: false, error: `A reminder for ${invoiceNumber} was already sent today` };
+    const recipients = await recipientsFor(tenantId, await getSettings(tenantId));
+    if (!recipients.length) return { ok: false, error: 'No alert recipient configured — set one in AI Agents → Settings' };
+    const row = await claim({ tenantId, inv, type: 'MANUAL', recipients, triggeredBy, userId, daysToDue: daysBetween(today(), inv.due_date) });
+    const r = await deliver(row, tenantId);
+    return r.ok ? { ok: true, invoice: invoiceNumber, recipients, transport: r.transport } : { ok: false, error: r.error };
+  } finally {
+    manualInFlight.delete(inv.id);
+  }
 };
 
 /** Admin reset: retire an alert so the daily job may send it again */
@@ -222,30 +233,56 @@ const runDailySummaries = async (tenantId, { trigger = 'SCHEDULER', userId = nul
 
 // ─────────── Scheduler ───────────
 
-const istHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: TIMEZONE, hour: '2-digit', hour12: false }).format(new Date()));
+const istHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: TIMEZONE, hour: '2-digit', hourCycle: 'h23' }).format(new Date()));
 let busy = false;
+const MAX_CRASHES_PER_DAY = 3;
 
-/** One scheduler tick: for each active company, run today's jobs once after the configured hour; retry failures */
+/**
+ * Has today's scheduled run of this agent been done? A run counts when it finished with a summary (emails that
+ * failed to send are retried separately, so they do not repeat the run). It does NOT count when:
+ *   • it crashed (no summary) — it is tried again on the next tick, at most MAX_CRASHES_PER_DAY times a day;
+ *   • it found no alert recipient and the settings were saved after it — so adding a recipient takes effect the same day.
+ */
+const scheduledRunDone = async (tenantId, agent, date) => {
+  const r = await db.one(
+    `SELECT COUNT(*) FILTER (WHERE r.summary IS NOT NULL
+              AND NOT (COALESCE((r.summary->>'no_recipients')::boolean, FALSE) AND COALESCE(s.updated_at > r.started_at, FALSE)))::int AS done,
+            COUNT(*) FILTER (WHERE r.status = 'FAILED' AND r.summary IS NULL)::int AS crashed
+       FROM agent_runs r LEFT JOIN agent_settings s ON s.tenant_id = r.tenant_id
+      WHERE r.tenant_id = $1 AND r.agent = $2 AND r.trigger = 'SCHEDULER' AND r.run_date = $3`, [tenantId, agent, date]);
+  return r.done > 0 || r.crashed >= MAX_CRASHES_PER_DAY;
+};
+
+/** Today's scheduled jobs for one company, each run until it is done (see scheduledRunDone); then retry failed emails */
+const tickTenant = async (tenantId, hour) => {
+  const invoiceSend = require('./invoiceSend');
+  const now = today();
+  if (istHour() >= hour) {
+    if (!(await scheduledRunDone(tenantId, 'PAYMENT_DUE_ALERTS', now))) {
+      const s = await runDueAlerts(tenantId, { trigger: 'SCHEDULER' })
+        .catch((e) => { logger.error(`Payment alerts for tenant ${tenantId} failed: ${e.message}`); return null; });
+      if (s && (s.sent.length || s.failed.length)) logger.info(`Payment alerts for tenant ${tenantId}: ${s.sent.length} sent, ${s.failed.length} failed`);
+    }
+    if (!(await scheduledRunDone(tenantId, 'INVOICE_SEND_ALERTS', now))) {
+      const inv = await invoiceSend.runInvoiceSendAlerts(tenantId, { trigger: 'SCHEDULER' })
+        .catch((e) => { logger.error(`Invoice send alerts for tenant ${tenantId} failed: ${e.message}`); return null; });
+      if (inv && (inv.sent.length || inv.failed.length)) logger.info(`Invoice send alerts for tenant ${tenantId}: ${inv.sent.length} sent, ${inv.failed.length} failed`);
+    }
+    if (!(await scheduledRunDone(tenantId, 'INVOICE_TRACKING', now))) await runDailySummaries(tenantId, { trigger: 'SCHEDULER' });
+  }
+  await retryFailed(tenantId);
+  await invoiceSend.retryFailed(tenantId);
+};
+
+/** One scheduler tick: for each active company, run today's jobs after the configured hour; retry failures */
 const tick = async () => {
   if (busy) return; busy = true;
   try {
     const hour = Number(process.env.REMINDER_HOUR || 7);
     const tenants = await db.many("SELECT id FROM tenants WHERE status = 'ACTIVE'");
     for (const t of tenants) {
-      if (istHour() >= hour) {
-        const done = await db.one("SELECT 1 FROM agent_runs WHERE tenant_id = $1 AND agent = 'PAYMENT_DUE_ALERTS' AND trigger = 'SCHEDULER' AND run_date = $2 LIMIT 1", [t.id, today()]);
-        if (!done) {
-          const s = await runDueAlerts(t.id, { trigger: 'SCHEDULER' });
-          if (s.sent.length || s.failed.length) logger.info(`Payment alerts for tenant ${t.id}: ${s.sent.length} sent, ${s.failed.length} failed`);
-          const inv = await require('./invoiceSend').runInvoiceSendAlerts(t.id, { trigger: 'SCHEDULER' })
-            .catch((e) => { logger.error(`Invoice send alerts for tenant ${t.id} failed: ${e.message}`); return null; });
-          if (inv && (inv.sent.length || inv.failed.length)) logger.info(`Invoice send alerts for tenant ${t.id}: ${inv.sent.length} sent, ${inv.failed.length} failed`);
-          await runDailySummaries(t.id, { trigger: 'SCHEDULER' });
-          continue;
-        }
-      }
-      await retryFailed(t.id);
-      await require('./invoiceSend').retryFailed(t.id);
+      // one company's error never stops the others
+      await tickTenant(t.id, hour).catch((e) => logger.error(`Agent scheduler failed for tenant ${t.id}: ${e.message}`));
     }
   } catch (e) {
     logger.error(`Agent scheduler failed: ${e.message}`);
@@ -259,4 +296,4 @@ const startScheduler = () => {
   return setInterval(tick, minutes * 60 * 1000);
 };
 
-module.exports = { runDueAlerts, runDailySummaries, sendManualReminder, resetReminder, retryFailed, getSettings, recipientsFor, parseEmails, compose, startScheduler, tick, MAX_ATTEMPTS };
+module.exports = { runDueAlerts, runDailySummaries, sendManualReminder, resetReminder, retryFailed, getSettings, recipientsFor, parseEmails, compose, startScheduler, tick, tickTenant, scheduledRunDone, MAX_ATTEMPTS };

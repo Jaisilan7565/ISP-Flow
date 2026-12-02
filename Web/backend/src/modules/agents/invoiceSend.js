@@ -114,13 +114,17 @@ const markSent = (alertId, now, repeat) => db.query(
   `UPDATE invoice_send_alerts SET emails_sent = emails_sent + 1, last_sent_on = $2, next_send_on = $3, updated_at = NOW() WHERE id = $1`,
   [alertId, now, addDays(now, repeat)]);
 
+/**
+ * Retry today's failed emails. A failed email from an earlier day is not retried: the alert's next_send_on did not
+ * move, so the daily run already sends a fresh email for it today — retrying the old one too would email twice.
+ */
 const retryFailed = async (tenantId, now = today()) => {
   const settings = await require('./reminders').getSettings(tenantId);
   const rows = await db.many(
     `SELECT m.id, m.alert_id, m.send_no, m.send_on::text AS send_on, m.recipients, m.subject, m.body
        FROM invoice_send_mails m JOIN invoice_send_alerts a ON a.id = m.alert_id
-      WHERE m.tenant_id = $1 AND m.status = 'FAILED' AND m.attempts < $2 AND a.status = 'OPEN'
-        AND m.updated_at <= NOW() - (INTERVAL '10 minutes' * m.attempts)`, [tenantId, MAX_ATTEMPTS]);
+      WHERE m.tenant_id = $1 AND m.status = 'FAILED' AND m.attempts < $2 AND a.status = 'OPEN' AND m.send_on = $3::date
+        AND m.updated_at <= NOW() - (INTERVAL '10 minutes' * m.attempts)`, [tenantId, MAX_ATTEMPTS, now]);
   const out = [];
   for (const m of rows) {
     const alert = await db.one(`${ALERT_SQL} WHERE a.id = $1`, [m.alert_id]);

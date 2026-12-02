@@ -28,7 +28,7 @@ const start = async () => {
     setInterval(tick, env.billingSchedulerMinutes * 60 * 1000);
   }
 
-  // AI agents: daily payment-due alerts (09:00 Asia/Kolkata), daily invoice & payment summaries, failed-email retries
+  // AI agents: daily payment-due and invoice send alerts (REMINDER_HOUR, default 07:00 Asia/Kolkata), daily invoice & payment summaries, failed-email retries
   agents.startScheduler();
 };
 

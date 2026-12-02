@@ -47,7 +47,8 @@ router.get('/overview', requirePerm('billing.view'), ah(async (req, res) => {
     db.many(`SELECT DISTINCT ON (agent) agent, trigger, status, started_at, finished_at, error, summary FROM agent_runs
               WHERE tenant_id = $1 AND agent <> 'ASSISTANT' ORDER BY agent, started_at DESC`, [t]),
     db.one(`SELECT COUNT(*) FILTER (WHERE status = 'SENT')::int AS sent, COUNT(*) FILTER (WHERE status = 'FAILED')::int AS failed,
-                   COUNT(*) FILTER (WHERE status = 'SENT' AND sent_at::date = $2::date)::int AS sent_today FROM payment_reminders WHERE tenant_id = $1`, [t, today()])
+                   COUNT(*) FILTER (WHERE status = 'SENT' AND (sent_at AT TIME ZONE $3)::date = $2::date)::int AS sent_today FROM payment_reminders WHERE tenant_id = $1`,
+    [t, today(), process.env.APP_TIMEZONE || 'Asia/Kolkata'])
   ]);
   const invoiceAlerts = await invoiceSend.list(t, { status: 'OPEN' });
   const recipients = await reminders.recipientsFor(t, settings);

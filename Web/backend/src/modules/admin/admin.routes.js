@@ -416,7 +416,8 @@ router.post('/vendors/import', requirePerm('masters.manage'),
  * bills, payments, documents (and their files), activity — and, unless keepMasters, clients and ISPs / vendors.
  * Tables are found from the database itself (every table with a tenant_id), so tables added later are covered too.
  */
-const KEEP_TABLES = new Set(['tenants', 'users', 'tenant_settings', 'schema_migrations', 'SequelizeMeta']);
+// settings tables are kept too (company settings, AI agent alert recipients and switches)
+const KEEP_TABLES = new Set(['tenants', 'users', 'tenant_settings', 'agent_settings', 'schema_migrations', 'SequelizeMeta']);
 const MASTER_TABLES = new Set(['customers', 'vendors']);
 
 /** Tenant tables in a safe delete order: a table is deleted only after every table that points at it */
