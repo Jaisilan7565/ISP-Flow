@@ -30,6 +30,9 @@ const start = async () => {
 
   // AI agents: daily payment-due and invoice send alerts (REMINDER_HOUR, default 07:00 Asia/Kolkata), daily invoice & payment summaries, failed-email retries
   agents.startScheduler();
+
+  // Link Monitor: pings LIVE static-IP sites (LINK_MONITOR_SECONDS base tick, per-company interval in AI Agents → Settings)
+  require('./src/modules/agents/linkMonitor').startLinkMonitor();
 };
 
 start().catch((e) => {

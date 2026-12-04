@@ -61,11 +61,11 @@ export const LINK_ROLES = [{ value: 'PRIMARY', label: 'Primary link' }, { value:
 export const STATIC_IP_OPTIONS = [
   { value: '0', label: 'Not needed' },
   { value: '1', label: '1 IP' },
-  { value: '4', label: '/30 block · 4 IPs' },
-  { value: '8', label: '/29 block · 8 IPs' },
-  { value: '16', label: '/28 block · 16 IPs' },
-  { value: '32', label: '/27 block · 32 IPs' },
-  { value: '64', label: '/26 block · 64 IPs' }
+  { value: '4', label: '4 IPs' },
+  { value: '8', label: '8 IPs' },
+  { value: '16', label: '16 IPs' },
+  { value: '32', label: '32 IPs' },
+  { value: '64', label: '64 IPs' }
 ];
 export const staticIpLabel = (n) => {
   const count = Number(n) || 0;
@@ -73,6 +73,16 @@ export const staticIpLabel = (n) => {
   return STATIC_IP_OPTIONS.find((o) => Number(o.value) === count)?.label || `${count} IPs`;
 };
 export const needsStaticIp = (x) => Number(x?.static_ip_count) > 0;
+
+/** The IP the Link Monitor pings (same as the server): the static IP; the WAN IP only if no static IP is recorded */
+const bareIp = (v) => (v ? String(v).split('/')[0].trim() : '');
+export const LINK_TARGET_LABEL = { STATIC: 'static IP', WAN: 'WAN IP' };
+export const linkTarget = (s) => {
+  const stat = bareIp(s?.static_ip_block); const wan = bareIp(s?.wan_ip);
+  if (stat) return { ip: stat, source: 'STATIC' };
+  if (wan) return { ip: wan, source: 'WAN' };
+  return { ip: '', source: null };
+};
 
 /** Small tags after a site name: "Secondary" and "Static IP ×8" (nothing for a plain primary link) */
 export const LinkTags = ({ role, ips }) => (

@@ -5,7 +5,7 @@ import { setTheme, openRecord, setActiveTab } from '../../store/slices/uiSlice';
 import { signedOut } from '../../store/slices/authSlice';
 import { useApi } from '../../api/hooks';
 import { Status } from '../common/ui';
-import { PLATFORM_NAV, TENANT_NAV, allowedTabs } from './Sidebar';
+import { PLATFORM_NAV, TENANT_NAV, allowedTabs, useAlertCount } from './Sidebar';
 
 const THEMES = [
   { id: 'cobalt', label: 'Cobalt', color: '#143D75' },
@@ -71,6 +71,7 @@ export const Header = ({ onChangePassword }) => {
   const isPlatform = user?.role === 'PLATFORM_OWNER';
   const tabs = allowedTabs(user);
   const nav = (isPlatform ? PLATFORM_NAV : TENANT_NAV).flatMap((g) => g.items).filter((i) => tabs.includes(i.id));
+  const alerts = useAlertCount(user);
 
   useEffect(() => {
     const close = (e) => menuRef.current && !menuRef.current.contains(e.target) && setMenu(false);
@@ -87,7 +88,7 @@ export const Header = ({ onChangePassword }) => {
         <Menu className="pointer-events-none absolute left-3 h-4 w-4 text-muted" />
         <select value={activeTab} onChange={(e) => dispatch(setActiveTab(e.target.value))} aria-label="Navigate"
           className="h-10 rounded-full border border-line-strong bg-card pl-9 pr-4 text-sm font-medium text-ink">
-          {nav.map((i) => <option key={i.id} value={i.id}>{i.label}</option>)}
+          {nav.map((i) => <option key={i.id} value={i.id}>{i.label}{i.badge === 'alerts' && alerts?.total ? ` (${alerts.total}${alerts.down ? ' down' : ''})` : ''}</option>)}
         </select>
       </label>
 

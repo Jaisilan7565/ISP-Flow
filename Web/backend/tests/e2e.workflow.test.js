@@ -809,7 +809,8 @@ test('E2E-32 Secondary link and static IP: priced monthly from survey to bill, a
   assert.deepEqual(noBlock.errors.map((x) => x.field), ['staticIpBlock']);
   assert.equal((await api('POST', `/sites/${site.id}/live`, { token: S.tok.muthu, body: { ...liveBody, staticIpBlock: '103.21.4.8/33' } })).status, 400, 'bad block refused');
   const live = ok(await api('POST', `/sites/${site.id}/live`, { token: S.tok.muthu, body: { ...liveBody, staticIpBlock: '103.21.4.8/29' } }));
-  assert.equal(live.site.static_ip_block, '103.21.4.8/29');
+  assert.equal(live.site.static_ip_block, '103.21.4.8', 'stored as a plain IP — the pasted /29 is dropped');
+  assert.equal(live.site.wan_ip, '103.24.121.2', 'WAN IP stored without /30');
   const bills = ok(await api('GET', `/invoices?siteId=${site.id}`, { token: S.tok.billing }));
   assert.equal(bills.length, 1, 'one first bill');
   const c1 = bills[0];
@@ -818,7 +819,7 @@ test('E2E-32 Secondary link and static IP: priced monthly from survey to bill, a
   assert.equal(c1.base_amount, 10000 + 9000 + 1200, '1st bill = OTC + link MRC + static IP');
   assert.equal(c1.ip_amount, 1200);
   assert.equal(c1.vendor_cost, 5000 + 6500, 'ISP OTC + ISP MRC incl. its static IP charge');
-  assert.equal(c1.static_ip_block, '103.21.4.8/29', 'printed on the bill');
+  assert.equal(c1.static_ip_block, '103.21.4.8', 'printed on the bill');
   assert.equal(c1.medium, 'BROADBAND', 'the bill describes a broadband link, not a leased line');
   S.ipSiteId = site.id;
   // the next cycle has no OTC

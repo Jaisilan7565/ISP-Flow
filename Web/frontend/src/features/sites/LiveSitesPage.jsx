@@ -11,7 +11,7 @@ import { Table, Loading, ErrorBox, selectClass } from '../../components/common/k
 import { useApi } from '../../api/hooks';
 import { hasPerm } from '../../store/slices/authSlice';
 import { formatCurrency, formatMbps, formatDate, todayIso } from '../../utils/formatters';
-import { useFocusRecord, Code, filterBy, LinkTags, mediumLabel, MEDIUMS } from '../shared';
+import { useFocusRecord, Code, filterBy, LinkTags, mediumLabel, MEDIUMS, linkTarget } from '../shared';
 import { SiteDrawer } from '../implementation/pages/ImplementationPage';
 import { VendorDrawer } from '../admin/VendorDrawer';
 
@@ -30,12 +30,33 @@ const ContractCell = ({ r }) => {
   return <div className="text-xs"><p className={tone}>{formatDate(r.contract_end)}</p><p className="text-muted">{left < 0 ? `ended ${-left} d ago` : `${left} d left`}</p></div>;
 };
 
+/** Link Monitor result: green = answering, red = not answering, grey = not checked yet */
+const LINK_DOT = { UP: ['bg-[#1E9E5A]', 'Link Monitor: reachable'], DOWN: ['bg-[#C0283C] animate-pulse', 'Link Monitor: NOT reachable'], UNKNOWN: ['bg-[#B8BCC6]', 'Link Monitor: not checked yet'] };
+const LinkDot = ({ r }) => {
+  const [cls, label] = LINK_DOT[r.link_state] || LINK_DOT.UNKNOWN;
+  const extra = r.link_state === 'DOWN' && r.link_down_since ? ` since ${new Date(r.link_down_since).toLocaleString('en-IN')}` : r.link_checked_at ? ` · checked ${new Date(r.link_checked_at).toLocaleTimeString('en-IN')}` : '';
+  return <span className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${cls}`} title={`${label}${extra}`} aria-label={label} />;
+};
+
+const ip = (v) => (v ? String(v).split('/')[0] : '');
+/** Circuit, then every IP with its role: WAN (the link), static (allotted to the client), with · pinged on the one the Link Monitor checks */
+const Ping = ({ on }) => (on ? <span className="ml-1 text-[10px] font-semibold uppercase text-brand-700" title="The Link Monitor pings this IP">· pinged</span> : null);
+const IpCell = ({ r }) => {
+  const t = r.status === 'LIVE' && r.static_ip_count > 0 && r.monitor_enabled !== false ? linkTarget(r).source : null;
+  return (
+    <div className="text-xs">
+      <p>{r.circuit_id || '—'}</p>
+      <p className="text-muted">WAN {ip(r.wan_ip) || '—'}<Ping on={t === 'WAN'} /></p>
+      {r.static_ip_block && <p className="text-muted">Static {ip(r.static_ip_block)}{r.static_ip_count > 1 ? ` ×${r.static_ip_count}` : ''}<Ping on={t === 'STATIC'} /></p>}    </div>
+  );
+};
+
 /** Spreadsheet of what is on screen (Excel opens it directly) */
 const exportCsv = (rows, money, billing) => {
-  const head = ['Site code', 'Site', "Client's site ID", 'Client', 'ISP', 'Medium', 'Bandwidth (Mbps)', 'Link type', 'Static IPs', 'Circuit ID', 'WAN IP', 'Live date', 'Contract end', 'Status', 'Disconnected on', 'Uptime 30 days %', 'Down now',
+  const head = ['Site code', 'Site', "Client's site ID", 'Client', 'ISP', 'Medium', 'Bandwidth (Mbps)', 'Link type', 'Static IPs', 'Static IP', 'Circuit ID', 'WAN IP', 'Live date', 'Contract end', 'Status', 'Disconnected on', 'Uptime 30 days %', 'Down now',
     ...(money ? ['Monthly price', 'Monthly ISP cost', 'Monthly margin'] : []), ...(billing ? ['Next bill', 'Billed', 'Received', 'Outstanding'] : [])];
   const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const lines = rows.map((r) => [r.code, r.site_name, r.client_site_ref, r.customer_name, r.vendor_name, mediumLabel(r.medium), r.bandwidth_mbps, r.link_role, r.static_ip_block || (r.static_ip_count || ''), r.circuit_id, r.wan_ip, r.live_date, r.contract_end, r.status, r.terminated_on, r.uptime_30d, r.open_fault ? 'yes' : '',
+  const lines = rows.map((r) => [r.code, r.site_name, r.client_site_ref, r.customer_name, r.vendor_name, mediumLabel(r.medium), r.bandwidth_mbps, r.link_role, r.static_ip_count || '', ip(r.static_ip_block), r.circuit_id, ip(r.wan_ip), r.live_date, r.contract_end, r.status, r.terminated_on, r.uptime_30d, r.open_fault ? 'yes' : '',
     ...(money ? [r.monthly_price, r.monthly_cost, r.monthly_margin] : []), ...(billing ? [r.next_bill_date, r.billed, r.received, r.outstanding] : [])].map(cell).join(','));
   const blob = new Blob([`﻿${[head.map(cell).join(','), ...lines].join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
@@ -113,12 +134,17 @@ export const LiveSitesPage = () => {
             columns={[
               { key: 'site', label: 'Site / client', render: (r) => <div><p className="font-semibold text-ink"><Code>{r.code}</Code> {r.site_name}{r.client_site_ref && <span className="ml-1 text-[11px] font-medium text-muted">[{r.client_site_ref}]</span>}<LinkTags role={r.link_role} ips={r.static_ip_count} /></p><p className="text-[11px] text-muted">{r.customer_name}{r.order_code ? ` · ${r.order_code}` : ''}</p></div> },
               { key: 'isp', label: 'ISP · link', render: (r) => <div className="text-xs"><button type="button" onClick={(e) => { e.stopPropagation(); setVendorId(r.vendor_id); }} className="inline-flex items-center gap-1 font-semibold text-brand-700 hover:underline" title={`All links with ${r.vendor_name}`}><Radio className="h-3.5 w-3.5" />{r.vendor_name}</button><p className="text-muted">{mediumLabel(r.medium)} · {formatMbps(r.bandwidth_mbps)}</p></div> },
-              { key: 'circuit', label: 'Circuit / IP', render: (r) => <div className="text-xs"><p>{r.circuit_id || '—'}</p><p className="text-muted">{r.static_ip_block || r.wan_ip || ''}</p></div> },
+              { key: 'circuit', label: 'Circuit / IP', render: (r) => <IpCell r={r} /> },
               { key: 'live', label: 'Live since · uptime', render: (r) => <div className="text-xs"><p>{formatDate(r.live_date)}</p>{r.status === 'LIVE' && <p className={r.sla_pct && r.uptime_30d < Number(r.sla_pct) ? 'font-semibold text-[#C0283C]' : 'text-muted'}>{r.uptime_30d}% (30 d)</p>}</div> },
               { key: 'contract', label: 'Contract ends', render: (r) => <ContractCell r={r} /> },
               ...(money ? [{ key: 'm', label: 'MRC / ISP cost', render: (r) => <div className="text-xs tnum"><p className="font-semibold text-ink">{formatCurrency(r.monthly_price)}</p><p className="text-muted">{formatCurrency(r.monthly_cost)} · margin {formatCurrency(r.monthly_margin)}</p></div> }] : []),
               ...(billing ? [{ key: 'b', label: 'Next bill · outstanding', render: (r) => <div className="text-xs tnum"><p>{r.status === 'LIVE' ? formatDate(r.next_bill_date) : '—'}</p><p className={r.overdue_bills ? 'font-semibold text-[#C0283C]' : 'text-muted'}>{formatCurrency(r.outstanding)}{r.overdue_bills ? ` · ${r.overdue_bills} overdue` : ''}</p></div> }] : []),
-              { key: 'st', label: 'Status', render: (r) => (r.open_fault ? <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#F3C5CB] bg-[#FDF0F1] px-2 py-0.5 text-[11px] font-semibold uppercase text-[#C0283C]" title={r.open_fault.description}>Down</span> : <Status value={r.status} />) }
+              { key: 'st', label: 'Status', render: (r) => (
+                <div className="flex items-center gap-1.5">
+                  {r.status === 'LIVE' && r.static_ip_count > 0 && r.monitor_enabled !== false && r.link_state && <LinkDot r={r} />}
+                  {r.open_fault ? <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#F3C5CB] bg-[#FDF0F1] px-2 py-0.5 text-[11px] font-semibold uppercase text-[#C0283C]" title={r.open_fault.description}>Down</span> : <Status value={r.status} />}
+                </div>
+              ) }
             ]} />
         </motion.div>
       )}

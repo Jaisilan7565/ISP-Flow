@@ -22,6 +22,7 @@ import BillingPage from './features/billing/pages/BillingPage';
 import TreasuryPage from './features/treasury/pages/TreasuryPage';
 import MastersPage from './features/admin/MastersPage';
 import LiveSitesPage from './features/sites/LiveSitesPage';
+import LinkAlertsPage from './features/sites/LinkAlertsPage';
 import TeamPage from './features/admin/TeamPage';
 import SettingsPage from './features/settings/pages/SettingsPage';
 import ActivityPage from './features/admin/ActivityPage';
@@ -33,6 +34,7 @@ const PAGES = {
   platform: PlatformPage,
   dashboard: DashboardPage,
   live: LiveSitesPage,
+  alerts: LinkAlertsPage,
   orders: ClientsPage,
   feasibility: FeasibilityPage,
   commercial: CommercialPage,

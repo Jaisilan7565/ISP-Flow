@@ -1,7 +1,8 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { motion } from 'framer-motion';
-import { CheckCircle2, ArrowRight, Radio, FileStack } from 'lucide-react';
+import { CheckCircle2, ArrowRight, Radio, FileStack, Pencil } from 'lucide-react';
+import { VendorDrawer } from '../../admin/VendorDrawer';
 import { page, rise } from '../../../utils/motion';
 import { Button, Status } from '../../../components/common/ui';
 import PageHeader from '../../../components/common/PageHeader';
@@ -11,11 +12,11 @@ import { Table, Loading, ErrorBox, KV, Section, NextStep, Stepper, DocumentsPane
 import { FormikForm, TextField, NumberField, DateField, SelectField, CheckboxField, FormError } from '../../../components/form/FormKit';
 import { R, MSG, yup } from '../../../validation/rules';
 import { useApi, useAction } from '../../../api/hooks';
-import { post } from '../../../api/client';
+import { post, put } from '../../../api/client';
 import { hasPerm } from '../../../store/slices/authSlice';
 import { setActiveTab, openRecord } from '../../../store/slices/uiSlice';
 import { formatCurrency, formatMbps, formatDate, formatDateTime, todayIso } from '../../../utils/formatters';
-import { useFocusRecord, RecordActivity, Site360Button, Code, filterBy, LinkTags, staticIpLabel, needsStaticIp, mediumLabel } from '../../shared';
+import { useFocusRecord, RecordActivity, Site360Button, Code, filterBy, LinkTags, staticIpLabel, needsStaticIp, mediumLabel, linkTarget, LINK_TARGET_LABEL } from '../../shared';
 import { shortName } from '../../../utils/names';
 
 const TABS = [
@@ -243,19 +244,86 @@ const LiveForm = ({ s }) => {
       <div className="grid gap-3 sm:grid-cols-3">
         <DateField name="liveDate" min={s.work_start_date} max={todayIso()} label="Live date *" hint="Billing starts from this date" />
         <TextField name="circuitId" label="Circuit ID *" hint="ISP's circuit / link ID" />
-        <TextField name="wanIp" label="WAN IP / subnet *" placeholder="103.24.120.45/30" hint="IPv4, optionally with /prefix" />
+        <TextField name="wanIp" label="WAN IP *" placeholder="103.24.120.45" hint="IPv4 address (a pasted /30 is dropped)" />
         <TextField name="gatewayIp" label="Gateway" hint="IPv4, e.g. 103.24.120.46" />
         <TextField name="primaryDns" label="Primary DNS" hint="IPv4 (optional)" />
         <TextField name="secondaryDns" label="Secondary DNS" hint="IPv4 (optional)" />
         <NumberField name="latencyMs" min="0" label="Latency (ms)" hint="Measured at acceptance test" />
         <NumberField name="packetLossPct" min="0" max="100" label="Packet loss %" hint="0–100" />
         <TextField name="mrtgUrl" type="url" label="MRTG / PRTG URL" hint="https://… graph link (optional)" />
-        {needsStaticIp(s) && <TextField name="staticIpBlock" label="Static IPs allotted *" placeholder="103.21.4.8/29" hint={`Needed: ${staticIpLabel(s.static_ip_count)}. IPv4 block, e.g. 103.21.4.8/29`} />}
+        {needsStaticIp(s) && <TextField name="staticIpBlock" label="Static IP allotted *" placeholder="103.21.4.8" hint={`Needed: ${staticIpLabel(s.static_ip_count)}. The (first) static IP, e.g. 103.21.4.8`} />}
         <DateField name="atSignoffDate" max={todayIso()} label="AT sign-off date *" hint="Date the client signed the acceptance test" />
         <TextField name="atSignedBy" className="sm:col-span-2" label={`AT signed by (${shortClient(s.customer_name)}) *`} hint="Name / designation of the client person who signed" />
       </div>
       <TextField name="remarks" label="Remarks" hint="Optional" />
       <NextStep>On save: the 1st bill to {s.customer_name} is created in Billing automatically, with the OTC and the 1st cycle together{s.client_mrc !== undefined ? ` (${formatCurrency(s.client_otc)} OTC + ${formatCurrency(s.client_mrc)} MRC${needsStaticIp(s) ? ` + static IP ${formatCurrency(s.client_ip_mrc)}` : ''} + GST)` : ''}. Upload the AT sign-off copy below.</NextStep>
+    </FormikForm>
+  );
+};
+
+const plainIp = (v) => (v ? String(v).split('/')[0].trim() : '');
+const orBlank = (v) => (v === null || v === undefined ? '' : String(v));
+
+/** Correct a live / disconnected site's details. Live date, prices and static IP count are changed elsewhere (they affect billing). */
+const EditLiveDetails = ({ s, onDone }) => {
+  const save = useAction((b) => put(`/sites/${s.id}/details`, b), { onSuccess: onDone });
+  const schema = yup.object({
+    circuitId: R.text(64).required(MSG.required),
+    wanIp: R.ipv4Cidr().required(MSG.required),
+    subnetMask: R.ipv4(),
+    gatewayIp: R.ipv4Cidr(),
+    primaryDns: R.ipv4(),
+    secondaryDns: R.ipv4(),
+    staticIpBlock: needsStaticIp(s) ? R.ipv4Cidr().required(`Enter the static IPs allotted (${staticIpLabel(s.static_ip_count)})`) : R.ipv4Cidr(),
+    latencyMs: R.number().min(0, 'Must be 0 or more').max(10000, 'Must be 10000 or less'),
+    packetLossPct: R.pct(),
+    mrtgUrl: R.url(),
+    atSignoffDate: notBefore(R.pastDate().required(MSG.required), s.work_start_date, 'Cannot be before the work start date'),
+    atSignedBy: R.text(128).required(MSG.required),
+    remarks: R.text(2000),
+    clientSiteRef: R.text(64),
+    siteContactName: R.text(128),
+    siteContactPhone: R.phone(),
+    address: R.text(1000)
+  });
+  const init = {
+    circuitId: orBlank(s.circuit_id), wanIp: plainIp(s.wan_ip), subnetMask: orBlank(s.subnet_mask), gatewayIp: plainIp(s.gateway_ip),
+    primaryDns: orBlank(s.primary_dns), secondaryDns: orBlank(s.secondary_dns), staticIpBlock: plainIp(s.static_ip_block),
+    latencyMs: s.latency_ms == null ? '' : Number(s.latency_ms), packetLossPct: s.packet_loss_pct == null ? '' : Number(s.packet_loss_pct), mrtgUrl: orBlank(s.mrtg_url),
+    atSignoffDate: orBlank(s.at_signoff_date).slice(0, 10), atSignedBy: orBlank(s.at_signed_by), remarks: orBlank(s.live_remarks),
+    clientSiteRef: orBlank(s.client_site_ref), siteContactName: orBlank(s.site_contact_name), siteContactPhone: orBlank(s.site_contact_phone), address: orBlank(s.address)
+  };
+  const submit = (v) => save.mutateAsync({ ...v, wanIp: plainIp(v.wanIp), gatewayIp: plainIp(v.gatewayIp), staticIpBlock: plainIp(v.staticIpBlock) });
+  return (
+    <FormikForm initialValues={init} schema={schema} busy={save.isPending} submitLabel="Save details" onSubmit={submit}
+      extra={<Button type="button" variant="ghost" onClick={onDone}>Cancel</Button>}>
+      <p className="text-xs font-semibold uppercase tracking-wide text-subtle">Link</p>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <TextField name="circuitId" label="Circuit ID *" hint="ISP's circuit / link ID" />
+        <TextField name="wanIp" label="WAN IP *" placeholder="103.24.120.45" hint="IPv4 address" />
+        {needsStaticIp(s) ? <TextField name="staticIpBlock" label="Static IP *" placeholder="103.21.4.8" hint={`${staticIpLabel(s.static_ip_count)} · the Link Monitor pings this IP`} /> : <TextField name="subnetMask" label="Subnet mask" placeholder="255.255.255.252" hint="Optional" />}
+        <TextField name="gatewayIp" label="Gateway" hint="IPv4 (optional)" />
+        <TextField name="primaryDns" label="Primary DNS" hint="IPv4 (optional)" />
+        <TextField name="secondaryDns" label="Secondary DNS" hint="IPv4 (optional)" />
+        {needsStaticIp(s) && <TextField name="subnetMask" label="Subnet mask" placeholder="255.255.255.252" hint="Optional" />}
+        <NumberField name="latencyMs" min="0" label="Latency (ms)" hint="At acceptance test" />
+        <NumberField name="packetLossPct" min="0" max="100" label="Packet loss %" hint="0–100" />
+        <TextField name="mrtgUrl" type="url" className={needsStaticIp(s) ? '' : 'sm:col-span-2'} label="MRTG / PRTG URL" hint="https://… graph link (optional)" />
+      </div>
+      <p className="mt-2 text-xs font-semibold uppercase tracking-wide text-subtle">Acceptance test</p>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <DateField name="atSignoffDate" max={todayIso()} label="AT sign-off date *" hint="" />
+        <TextField name="atSignedBy" className="sm:col-span-2" label="AT signed by *" hint="Name / designation of the client person" />
+      </div>
+      <p className="mt-2 text-xs font-semibold uppercase tracking-wide text-subtle">Site</p>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <TextField name="clientSiteRef" label="Client's site ID" hint="Optional" />
+        <TextField name="siteContactName" label="Contact at site" hint="Optional" />
+        <TextField name="siteContactPhone" label="Contact phone" hint="Optional" />
+      </div>
+      <TextField name="address" label="Address" hint="Optional" />
+      <TextField name="remarks" label="Remarks" hint="Optional" />
+      <NextStep>The live date, prices and number of static IPs are not changed here — use Bandwidth / price changes, Renew or Reconnect, which keep billing right.</NextStep>
     </FormikForm>
   );
 };
@@ -470,15 +538,19 @@ export const SiteDrawer = ({ id, onClose }) => {
   const { data: s, isLoading, error } = useApi(id ? `/sites/${id}` : null);
   const { manage, deliver, user } = useSiteRights(s);
   const company = shortName(user.tenant_name) || 'us';
+  const [ispFor, setIspFor] = useState(null); // site id whose ISP panel is open
+  const [editFor, setEditFor] = useState(null); // site id whose live details are being edited
+  const canSeeIsp = hasPerm(user, 'masters.view');
   return (
     <Drawer open={Boolean(id)} onClose={onClose} label="Site" width="sm:w-[680px]">
       {isLoading || !s ? (error ? <ErrorBox error={error} /> : <Loading />) : (
         <div>
           <div className="flex flex-wrap items-center gap-2 pr-10"><Code>{s.code}</Code><Status value={s.status} />{s.sla_overdue && <span className="rounded bg-[#FDF0F1] px-2 py-0.5 text-[11px] font-semibold text-[#C0283C]">SLA overdue</span>}</div>
           <h2 className="mt-2 text-xl font-semibold text-ink">{s.site_name}<LinkTags role={s.link_role} ips={s.static_ip_count} /></h2>
-          <p className="text-sm text-muted">{s.customer_name}{s.client_site_ref ? ` · site ${s.client_site_ref}` : ''} · {formatMbps(s.bandwidth_mbps)} via {s.vendor_name} · {s.quote_code}</p>
+          <p className="text-sm text-muted">{s.customer_name}{s.client_site_ref ? ` · site ${s.client_site_ref}` : ''} · {formatMbps(s.bandwidth_mbps)} via {canSeeIsp ? <button type="button" onClick={() => setIspFor(s.id)} className="font-semibold text-brand-700 hover:underline" title={`Open ${s.vendor_name}: contact, links, faults`}>{s.vendor_name}</button> : s.vendor_name} · {s.quote_code}</p>
           <div className="mt-3"><Stepper steps={['Awaiting PO', 'PO received', 'ISP work start', 'Site live']} current={STEP[s.status]} /></div>
           <div className="mt-3 flex flex-wrap gap-2"><Site360Button id={s.id} />
+            {canSeeIsp && s.vendor_id && <Button size="sm" variant="outline" title="ISP contact, its other links, faults and bills" onClick={() => setIspFor(s.id)}><Radio className="h-3.5 w-3.5" /> ISP · {s.vendor_name}</Button>}
             {s.order_id && <Button size="sm" variant="outline" onClick={() => { onClose(); dispatch(openRecord({ module: 'orders', id: s.order_id })); }}>Order {s.order_code}</Button>}
             {s.status === 'LIVE' && hasPerm(user, 'billing.view') && <Button size="sm" onClick={() => { onClose(); dispatch(setActiveTab('billing')); }}>Go to billing <ArrowRight className="h-3.5 w-3.5" /></Button>}
           </div>
@@ -518,12 +590,21 @@ export const SiteDrawer = ({ id, onClose }) => {
           {s.status === 'BLOCKED' && <div className="mt-3"><NextStep tone="warn">Resolve every pending item before the site can go live.</NextStep></div>}
           {s.status === 'WORK_STARTED' && deliver && <Section title="Step 3 · Details of site live"><LiveForm s={s} /></Section>}
 
-          {['LIVE', 'TERMINATED'].includes(s.status) && (
+          {['LIVE', 'TERMINATED'].includes(s.status) && editFor === s.id && (
+            <Section title="Edit site details"><EditLiveDetails key={s.updated_at} s={s} onDone={() => setEditFor(null)} /></Section>
+          )}
+          {['LIVE', 'TERMINATED'].includes(s.status) && editFor !== s.id && (
             <Section title="Site live details">
+              {deliver && <div className="-mt-1 mb-3"><Button size="sm" variant="outline" onClick={() => setEditFor(s.id)}><Pencil className="h-3.5 w-3.5" /> Edit details</Button></div>}
               <KV cols={3} items={[
                 ['Live date', formatDate(s.live_date)], ['Contract ends', contractText(s)],
                 Number(s.cycle_base) > 0 && ['Reconnected / billing from', formatDate(s.billing_start)],
-                s.status === 'LIVE' && ['Uptime (30 days)', <span key="u" className={s.sla_pct && s.uptime_30d < Number(s.sla_pct) ? 'font-semibold text-[#C0283C]' : ''}>{s.uptime_30d}%{s.sla_pct ? ` · SLA ${s.sla_pct}%` : ''}</span>], ['Circuit ID', s.circuit_id], ['WAN IP', s.wan_ip], s.static_ip_block && ['Static IPs', s.static_ip_block], ['Gateway', s.gateway_ip], ['DNS', [s.primary_dns, s.secondary_dns].filter(Boolean).join(', ') || '—'],
+                s.status === 'LIVE' && ['Uptime (30 days)', <span key="u" className={s.sla_pct && s.uptime_30d < Number(s.sla_pct) ? 'font-semibold text-[#C0283C]' : ''}>{s.uptime_30d}%{s.sla_pct ? ` · SLA ${s.sla_pct}%` : ''}</span>], ['Circuit ID', s.circuit_id], ['WAN IP', plainIp(s.wan_ip) || '—'], s.static_ip_block && ['Static IPs', `${plainIp(s.static_ip_block)} · ${staticIpLabel(s.static_ip_count)}`],
+                s.status === 'LIVE' && needsStaticIp(s) && ['Link Monitor pings', (() => {
+                  const t = linkTarget(s);
+                  if (s.monitor_enabled === false) return <span key="mon" className="text-muted">Off for this site</span>;
+                  return <span key="mon" className={t.source === 'WAN' ? 'text-[#B26B00]' : ''} title={t.source === 'WAN' ? 'No static IP recorded — enter it with Edit details' : 'The static IP — change it with Edit details'}>{t.ip || '—'} <span className="text-muted">({LINK_TARGET_LABEL[t.source] || 'no IP'})</span></span>;
+                })()], ['Gateway', s.gateway_ip], ['DNS', [s.primary_dns, s.secondary_dns].filter(Boolean).join(', ') || '—'],
                 ['Latency / loss', `${s.latency_ms ?? '—'} ms / ${s.packet_loss_pct ?? '—'} %`], ['AT sign-off', `${formatDate(s.at_signoff_date)} · ${s.at_signed_by}`],
                 ['AT document', s.at_docs ? '✓ uploaded' : <span key="a" className="text-[#B26B00]">Not uploaded</span>],
                 ['MRTG', s.mrtg_url ? <a key="m" href={s.mrtg_url} target="_blank" rel="noreferrer" className="text-brand-700 underline">Open</a> : '—']
@@ -544,6 +625,7 @@ export const SiteDrawer = ({ id, onClose }) => {
 
           <Section title="Documents"><DocumentsPanel entityType="SITE" entityId={s.id} types={['PO_COPY', 'WORK_ORDER', 'AT_SIGNOFF', 'COMMISSIONING_REPORT', 'OTHER']} canEdit={deliver} /></Section>
           <RecordActivity entityId={s.id} />
+          <VendorDrawer id={ispFor === s.id ? s.vendor_id : null} onClose={() => setIspFor(null)} stacked />
         </div>
       )}
     </Drawer>

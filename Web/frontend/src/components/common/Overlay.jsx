@@ -57,8 +57,9 @@ export const Modal = ({ open, onClose, title, children, width = 'max-w-[480px]' 
   );
 };
 
-export const Drawer = ({ open, onClose, children, label = 'Details', width = 'sm:w-[420px]' }) => {
-  useEscape(open, onClose);
+/** stacked: a drawer opened over another drawer — Escape closes it first, not the one underneath */
+export const Drawer = ({ open, onClose, children, label = 'Details', width = 'sm:w-[420px]', stacked = false }) => {
+  useEscape(open, onClose, stacked);
   return createPortal(
     <AnimatePresence>
       {open && (

@@ -19,8 +19,13 @@ const reminders = require('./reminders');
 const assistant = require('./assistant');
 const mailer = require('./mailer');
 const invoiceSend = require('./invoiceSend');
+const linkMonitor = require('./linkMonitor');
 
 router.use(authenticate, requireTenant);
+
+/** Comma-separated TCP ports, e.g. "80,443,8291" (empty = none) */
+const PORTS = Joi.string().trim().allow('').max(64).pattern(/^\d{1,5}(\s*,\s*\d{1,5})*$/).custom((v, h) => (v.split(',').every((p) => Number(p) > 0 && Number(p) < 65536) ? v : h.message('Ports must be between 1 and 65535')))
+  .messages({ 'string.pattern.base': 'Ports: numbers separated by commas, e.g. 80,443,8291' });
 
 /** Simple per-user rate limit for the assistant (protects the API key's budget) */
 const hits = new Map();
@@ -122,9 +127,27 @@ router.post('/invoice-alerts/:id/done', requirePerm('billing.manage'), validate(
   return sendSuccess(res, r, 'Marked as sent — no more reminders for this renewal');
 }));
 
+/* ---------------- Link Monitor: LIVE static-IP sites checked every minute, emails when down past the grace period ---------------- */
+router.get('/link-monitor', requirePerm('implementation.view'), ah(async (req, res) => sendSuccess(res, await linkMonitor.overview(req.tenantId))));
+router.get('/link-monitor/incidents/:id/emails', requirePerm('implementation.view'), ah(async (req, res) => sendSuccess(res, await linkMonitor.incidentMails(req.tenantId, req.params.id))));
+router.post('/link-monitor/check/:id', requirePerm('settings.manage'), ah(async (req, res) => {
+  const r = await linkMonitor.checkSite(req.tenantId, req.params.id);
+  if (!r) throw ApiError.notFound('Site');
+  return sendSuccess(res, r, r.error ? r.error : `${r.site} (${r.ip}) is ${r.up ? `UP${r.method ? ` via ${r.method}` : ''}${r.rttMs != null ? ` · ${r.rttMs} ms` : ''}` : 'NOT reachable'}`);
+}));
+router.post('/link-monitor/run', requirePerm('settings.manage'), ah(async (req, res) => {
+  const r = await linkMonitor.runLinkMonitor(req.tenantId, { trigger: 'MANUAL', userId: req.user.id });
+  return sendSuccess(res, r, r.disabled ? 'Link Monitor is switched off in Settings' : `Checked ${r.checked} site(s): ${r.up} up, ${r.down} down${r.degraded ? ' — most sites unreachable, server connectivity suspected' : ''}`);
+}));
+router.post('/link-monitor/test-email', requirePerm('settings.manage'), ah(async (req, res) => {
+  const r = await linkMonitor.sendTestEmail(req.tenantId, req.user.name);
+  if (!r.ok) throw ApiError.conflict(r.error);
+  return sendSuccess(res, r, r.transport === 'OUTBOX' ? 'Test email saved to the server outbox (SMTP not configured)' : `Test email sent to ${r.recipients.join(', ')}`);
+}));
+
 router.get('/settings', requirePerm('billing.view'), ah(async (req, res) => {
-  const s = await reminders.getSettings(req.tenantId);
-  return sendSuccess(res, { ...s, effective_recipients: await reminders.recipientsFor(req.tenantId, s), smtp_configured: mailer.smtpConfigured(), assistant_configured: assistant.configured(), assistant_provider: assistant.providerLabel() });
+  const s = await linkMonitor.getSettings(req.tenantId);
+  return sendSuccess(res, { ...s, effective_recipients: await reminders.recipientsFor(req.tenantId, s), monitor_effective_recipients: await linkMonitor.recipientsFor(req.tenantId, s), smtp_configured: mailer.smtpConfigured(), assistant_configured: assistant.configured(), assistant_provider: assistant.providerLabel() });
 }));
 
 router.put('/settings', requirePerm('settings.manage'), validate(Joi.object({
@@ -134,12 +157,24 @@ router.put('/settings', requirePerm('settings.manage'), validate(Joi.object({
   reminderDaysBefore: Joi.number().integer().min(1).max(30).default(2),
   invoiceSendEnabled: Joi.boolean().default(true),
   invoiceSendDaysBefore: Joi.number().integer().min(1).max(30).default(7),
-  invoiceSendRepeatDays: Joi.number().integer().min(1).max(15).default(3)
+  invoiceSendRepeatDays: Joi.number().integer().min(1).max(15).default(3),
+  // Link Monitor — optional, left unchanged when not sent
+  monitorEnabled: Joi.boolean(),
+  monitorEmails: Joi.string().allow('').max(2000),
+  monitorGraceMinutes: Joi.number().integer().min(5).max(240),
+  monitorIntervalSeconds: Joi.number().integer().min(30).max(900),
+  monitorRepeatHours: Joi.number().integer().min(0).max(48),
+  monitorDefaultPorts: PORTS
 })), ah(async (req, res) => {
   const b = req.body;
   const emails = reminders.parseEmails(b.reminderEmails);
   const bad = String(b.reminderEmails).split(/[,;\s]+/).filter((e) => e.trim() && !emails.includes(e.trim().toLowerCase()));
   if (bad.length) throw ApiError.badRequest(`Not a valid email: ${bad.join(', ')}`);
+  const monitorEmails = b.monitorEmails === undefined ? undefined : reminders.parseEmails(b.monitorEmails);
+  if (monitorEmails) {
+    const badM = String(b.monitorEmails).split(/[,;\s]+/).filter((e) => e.trim() && !monitorEmails.includes(e.trim().toLowerCase()));
+    if (badM.length) throw ApiError.badRequest(`Not a valid email: ${badM.join(', ')}`);
+  }
   await db.query(
     `INSERT INTO agent_settings (tenant_id, reminder_emails, reminders_enabled, overdue_alerts_enabled, reminder_days_before, updated_by, updated_at,
        invoice_send_enabled, invoice_send_days_before, invoice_send_repeat_days)
@@ -147,6 +182,18 @@ router.put('/settings', requirePerm('settings.manage'), validate(Joi.object({
      ON CONFLICT (tenant_id) DO UPDATE SET reminder_emails = $2, reminders_enabled = $3, overdue_alerts_enabled = $4, reminder_days_before = $5, updated_by = $6, updated_at = NOW(),
        invoice_send_enabled = $7, invoice_send_days_before = $8, invoice_send_repeat_days = $9`,
     [req.tenantId, emails.join(', '), b.remindersEnabled, b.overdueAlertsEnabled, b.reminderDaysBefore, req.user.id, b.invoiceSendEnabled, b.invoiceSendDaysBefore, b.invoiceSendRepeatDays]);
+  const monitorTouched = ['monitorEnabled', 'monitorEmails', 'monitorGraceMinutes', 'monitorIntervalSeconds', 'monitorRepeatHours', 'monitorDefaultPorts'].some((k) => b[k] !== undefined);
+  if (monitorTouched) {
+    await db.query(
+      `UPDATE agent_settings SET monitor_enabled = COALESCE($2, monitor_enabled), monitor_emails = COALESCE($3, monitor_emails),
+         monitor_grace_minutes = COALESCE($4, monitor_grace_minutes), monitor_interval_seconds = COALESCE($5, monitor_interval_seconds),
+         monitor_repeat_hours = COALESCE($6, monitor_repeat_hours), monitor_default_ports = COALESCE($7, monitor_default_ports) WHERE tenant_id = $1`,
+      [req.tenantId, b.monitorEnabled ?? null, monitorEmails ? monitorEmails.join(', ') : null, b.monitorGraceMinutes ?? null, b.monitorIntervalSeconds ?? null,
+        b.monitorRepeatHours ?? null, b.monitorDefaultPorts !== undefined ? linkMonitor.parsePorts(b.monitorDefaultPorts).join(',') : null]);
+    const s = await linkMonitor.getSettings(req.tenantId);
+    await activity.log(null, { tenantId: req.tenantId, userId: req.user.id, entityType: 'AI_AGENT', action: 'LINK_MONITOR_SETTINGS',
+      message: `Link Monitor settings: ${s.monitor_enabled ? 'on' : 'off'}, alert after ${s.monitor_grace_minutes} min down, check every ${s.monitor_interval_seconds} s, repeat ${s.monitor_repeat_hours ? `every ${s.monitor_repeat_hours} h` : 'off'}, ports ${s.monitor_default_ports}, recipients ${s.monitor_emails || '(same as payment alerts)'}` });
+  }
   await activity.log(null, { tenantId: req.tenantId, userId: req.user.id, entityType: 'AI_AGENT', action: 'AI_SETTINGS_UPDATED',
     message: `Payment alert settings changed: recipients ${emails.join(', ') || '(none)'}, D-${b.reminderDaysBefore}, reminders ${b.remindersEnabled ? 'on' : 'off'}, overdue alerts ${b.overdueAlertsEnabled ? 'on' : 'off'}; invoice send alerts ${b.invoiceSendEnabled ? `on (${b.invoiceSendDaysBefore} days before renewal, repeat every ${b.invoiceSendRepeatDays} days)` : 'off'}` });
   return sendSuccess(res, await reminders.getSettings(req.tenantId), 'Alert settings saved');

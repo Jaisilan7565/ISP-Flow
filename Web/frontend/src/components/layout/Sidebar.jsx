@@ -2,15 +2,16 @@ import React from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { motion } from 'framer-motion';
 import {
-  LayoutDashboard, Briefcase, Compass, FileSpreadsheet, Network, Receipt, Landmark, Settings, Radio, Building2, Users, Database, History, Wifi, Bot
+  LayoutDashboard, Briefcase, Compass, FileSpreadsheet, Network, Receipt, Landmark, Settings, Radio, Building2, Users, Database, History, Wifi, Bot, Siren
 } from 'lucide-react';
 import { setActiveTab } from '../../store/slices/uiSlice';
 import { hasPerm } from '../../store/slices/authSlice';
+import { useApi } from '../../api/hooks';
 import { spring } from '../../utils/motion';
 import TopographicCard from '../common/TopographicCard';
 
 export const TENANT_NAV = [
-  { group: 'Overview', items: [{ id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard }, { id: 'live', label: 'Live Sites', icon: Wifi, perm: 'implementation.view' }] },
+  { group: 'Overview', items: [{ id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard }, { id: 'live', label: 'Live Sites', icon: Wifi, perm: 'implementation.view' }, { id: 'alerts', label: 'Link Alerts', icon: Siren, perm: 'implementation.view', badge: 'alerts' }] },
   {
     group: 'Workflow',
     items: [
@@ -42,11 +43,31 @@ export const allowedTabs = (user) => {
   return nav.flatMap((g) => g.items).filter((i) => !i.perm || hasPerm(user, i.perm)).map((i) => i.id);
 };
 
+/** Open link alerts for the sidebar badge: refreshed every minute and on every live-sync event */
+export const useAlertCount = (user) => {
+  const allowed = Boolean(user) && user.role !== 'PLATFORM_OWNER' && hasPerm(user, 'implementation.view');
+  const { data } = useApi(allowed ? '/sites/alerts/count' : null, null, { refetchInterval: 60000 });
+  return data || null;
+};
+
+const AlertBadge = ({ c, active }) => {
+  if (!c?.total) return null;
+  // red when a link is down, amber while links are only "going down" / tickets to close
+  const tone = c.down ? 'bg-[#C0283C] text-white' : c.grace ? 'bg-[#E89B12] text-white' : 'bg-brand-700 text-white';
+  return (
+    <span title={`${c.down} down · ${c.grace} going down · ${c.to_close} ticket(s) to close`}
+      className={`relative z-10 ml-auto grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-bold tnum ${tone} ${active ? 'ring-2 ring-white/70' : ''} ${c.down ? 'animate-pulse' : ''}`}>
+      {c.total > 99 ? '99+' : c.total}
+    </span>
+  );
+};
+
 export const Sidebar = () => {
   const dispatch = useDispatch();
   const activeTab = useSelector((s) => s.ui.activeTab);
   const user = useSelector((s) => s.auth.user);
   const nav = user?.role === 'PLATFORM_OWNER' ? PLATFORM_NAV : TENANT_NAV;
+  const alerts = useAlertCount(user);
 
   return (
     <aside className="relative hidden h-full w-[248px] shrink-0 flex-col overflow-y-auto rounded-panel bg-panel p-4 shadow-card lg:flex">
@@ -81,6 +102,7 @@ export const Sidebar = () => {
                     {active && <motion.div layoutId="sidebar-active-pill" transition={spring.layout} className="btn-primary absolute inset-0 rounded-full" />}
                     <Icon className="relative z-10 h-4 w-4 shrink-0" />
                     <span className="relative z-10 truncate">{item.label}</span>
+                    {item.badge === 'alerts' && <AlertBadge c={alerts} active={active} />}
                   </button>
                 );
               })}

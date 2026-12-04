@@ -4,6 +4,9 @@ FROM node:24-alpine
 ENV NODE_ENV=production
 WORKDIR /app
 
+# iputils ping for the Link Monitor (uses unprivileged ICMP sockets — see ping_group_range in docker-compose.yml)
+RUN apk add --no-cache iputils-ping
+
 # Install production dependencies only (cached unless package files change)
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { motion } from 'framer-motion';
-import { Send, Play, RotateCcw, Receipt, BellRing, Wallet, Sparkles, Loader2, AlertTriangle, CheckCircle2, FileClock } from 'lucide-react';
+import { Send, Play, RotateCcw, Receipt, BellRing, Wallet, Sparkles, Loader2, AlertTriangle, CheckCircle2, FileClock, Activity, RefreshCw, Pencil, Mail } from 'lucide-react';
 import { page, rise, list } from '../../utils/motion';
 import { Button, Card, CardTitle, Status, StatusBadge } from '../../components/common/ui';
 import PageHeader from '../../components/common/PageHeader';
@@ -17,7 +17,8 @@ const AGENTS = {
   INVOICE_TRACKING: { label: 'Invoice Tracking Agent', icon: Receipt, blurb: 'Tracks every bill: pending, part paid, overdue, paid. Daily invoice summary.' },
   PAYMENT_DUE_ALERTS: { label: 'Payment Due Alert Agent', icon: BellRing, blurb: 'Checks due dates every day at 7 AM IST and emails the team 2 days before, on the due day and when overdue.' },
   PAYMENT_RECORDS: { label: 'Payment Record Agent', icon: Wallet, blurb: 'Matches payments received with bills, tracks payments to ISPs, flags possible duplicates.' },
-  INVOICE_SEND_ALERTS: { label: 'Invoice Send Alert Agent', icon: FileClock, blurb: 'Emails the team 7 days before each site renewal to send the invoice to the client, and again every 3 days until it is marked done.' }
+  INVOICE_SEND_ALERTS: { label: 'Invoice Send Alert Agent', icon: FileClock, blurb: 'Emails the team 7 days before each site renewal to send the invoice to the client, and again every 3 days until it is marked done.' },
+  LINK_MONITOR: { label: 'Link Monitor Agent', icon: Activity, blurb: 'Pings every live static-IP site every minute. Emails the team when a link stays down past the grace period (15 min) and when it is back.' }
 };
 
 const TRACK_TONE = { NOT_SUBMITTED: 'warn', PENDING_PAYMENT: 'info', PARTIALLY_PAID: 'warn', OVERDUE: 'bad', PAID: 'good', CANCELLED: 'off' };
@@ -357,6 +358,145 @@ const InvoiceAlertEmails = ({ id, onClose }) => {
   );
 };
 
+// ─────────────────────────── Link Monitor ───────────────────────────
+
+const LINK_TONE = { UP: 'good', DOWN: 'bad', UNKNOWN: 'off' };
+const LINK_LABEL = { UP: 'Up', DOWN: 'Down', UNKNOWN: 'Not checked' };
+const ago = (d) => {
+  if (!d) return '';
+  const m = Math.max(0, Math.round((Date.now() - new Date(d)) / 60000));
+  return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} d ${Math.floor((m % 1440) / 60)} h`;
+};
+const duration = (sec) => (sec == null ? '' : ago(Date.now() - sec * 1000));
+
+const LinkMonitor = () => {
+  const user = useSelector((s) => s.auth.user);
+  const admin = hasPerm(user, 'settings.manage');
+  const { data, isLoading, error } = useApi('/agents/link-monitor', null, { refetchInterval: 30000 });
+  const [filter, setFilter] = useState('ALL');
+  const [edit, setEdit] = useState(null);
+  const [incId, setIncId] = useState(null);
+  const check = useAction((id) => post(`/agents/link-monitor/check/${id}`));
+  const runAll = useAction(() => post('/agents/link-monitor/run'));
+  if (isLoading) return <Loading />;
+  if (error) return <ErrorBox error={error} />;
+  const count = (st) => data.sites.filter((s) => s.link_state === st).length;
+  const rows = data.sites.filter((s) => filter === 'ALL' || s.link_state === filter);
+  const lr = data.last_round;
+  return (
+    <motion.div variants={list} className="space-y-4">
+      {(!data.enabled || !data.recipients.length || !data.smtp_configured) && (
+        <NextStep tone="warn">
+          {!data.enabled && <>Link Monitor is switched off — turn it on under <b>Settings</b>. </>}
+          {!data.recipients.length && <>No alert email set — add one under <b>Settings</b>. </>}
+          {!data.smtp_configured && <>Email server (SMTP) not configured: link alerts are saved to the server outbox instead of being sent.</>}
+        </NextStep>
+      )}
+      <motion.div variants={list} className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="Monitored links" value={data.sites.filter((s) => s.monitored).length} hint={`checked every ${data.interval_seconds} s`} />
+        <Stat label="Up" value={count('UP')} />
+        <Stat label="Down now" value={count('DOWN')} hint={`email after ${data.grace_minutes} min down`} tone={count('DOWN') ? 'bad' : undefined} />
+        <Stat label="Last check" value={lr ? ago(lr.at) || 'just now' : '—'} hint={lr ? (lr.degraded ? 'Most sites unreachable — server connection suspected' : `${lr.up} up · ${lr.down} down`) : 'waiting for the first round'} tone={lr?.degraded ? 'bad' : undefined} />
+      </motion.div>
+
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle>Live static-IP links</CardTitle>
+            <p className="mt-1 max-w-3xl text-[12.5px] text-muted">Each site is pinged; if ping is blocked, the TCP ports are tried ({data.default_ports || 'none'} unless set on the site). The static IP is pinged (the WAN IP only if no static IP is recorded). A link down for more than {data.grace_minutes} min opens a fault on the site and emails {data.recipients.join(', ') || 'nobody (set recipients)'}.</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <PillTabs size="sm" value={filter} onChange={setFilter} options={[{ id: 'ALL', label: 'All', count: data.sites.length }, { id: 'DOWN', label: 'Down', count: count('DOWN') }, { id: 'UP', label: 'Up', count: count('UP') }, { id: 'UNKNOWN', label: 'Not checked', count: count('UNKNOWN') }]} />
+            {admin && <Button size="sm" variant="outline" disabled={runAll.isPending} onClick={() => runAll.mutate()}>{runAll.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Check all now</Button>}
+          </div>
+        </div>
+        <div className="mt-3">
+          <Table rowKey="id" empty="No live site with static IPs" rows={rows} columns={[
+            { key: 'site', label: 'Site / client', render: (s) => <span><span className="font-medium text-ink">{s.code}</span> {s.site_name}<span className="block text-[11px] text-subtle">{s.customer_name}{s.isp_name ? ` · ${s.isp_name}` : ''}</span></span> },
+            { key: 'ip', label: 'Checked IP', render: (s) => <span className="text-[12.5px]">{s.target_ip || <span className="text-[#C0283C]">No valid IP</span>}<span className="block text-[11px] text-subtle">{{ STATIC: 'static IP', WAN: 'WAN IP' }[s.target_source] || '—'}{s.monitor_ports ? ` · ports ${s.monitor_ports}` : ''}</span></span> },
+            { key: 'state', label: 'Status', render: (s) => (
+              <div className="space-y-1">
+                {s.monitored ? <StatusBadge tone={LINK_TONE[s.link_state]}>{LINK_LABEL[s.link_state]}</StatusBadge> : <StatusBadge tone="off">Not monitored</StatusBadge>}
+                {s.link_state === 'DOWN' && <p className="text-[11px] text-[#C0283C]">for {ago(s.link_down_since)}{s.incident_id ? ' · team emailed' : ` · email after ${data.grace_minutes} min`}</p>}
+              </div>
+            ) },
+            { key: 'rtt', label: 'Reply', render: (s) => (s.link_state === 'UP' ? <span className="text-[12.5px]">{s.link_rtt_ms != null ? `${s.link_rtt_ms} ms` : '—'}<span className="block text-[11px] text-subtle">{s.link_method}</span></span> : '—') },
+            { key: 'checked', label: 'Last check', render: (s) => <span className="text-[12px] text-subtle">{s.link_checked_at ? formatDateTime(s.link_checked_at) : '—'}</span> },
+            ...(admin ? [{ key: 'act', label: '', render: (s) => (
+              <div className="flex justify-end gap-1.5">
+                <Button size="sm" variant="ghost" title="Check this link now" disabled={check.isPending && check.variables === s.id} onClick={(e) => { e.stopPropagation(); check.mutate(s.id); }}>
+                  {check.isPending && check.variables === s.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                </Button>
+                <Button size="sm" variant="ghost" title="Ports, on/off" onClick={(e) => { e.stopPropagation(); setEdit(s); }}><Pencil className="h-3.5 w-3.5" /></Button>
+              </div>
+            ) }] : [])
+          ]} />
+        </div>
+      </Card>
+
+      <Card>
+        <CardTitle>Outages</CardTitle>
+        <p className="mt-1 text-[12.5px] text-muted">Links that stayed down past the grace period. Click one to see the emails sent.</p>
+        <div className="mt-3">
+          <Table rowKey="id" empty="No outages recorded" rows={data.incidents} onRowClick={(r) => setIncId(r.id)} columns={[
+            { key: 'site', label: 'Site / client', render: (r) => <span><span className="font-medium text-ink">{r.site_code}</span> {r.site_name}<span className="block text-[11px] text-subtle">{r.customer_name}</span></span> },
+            { key: 'target_ip', label: 'IP' },
+            { key: 'down_since', label: 'Down since', render: (r) => formatDateTime(r.down_since) },
+            { key: 'recovered_at', label: 'Back up', render: (r) => (r.recovered_at ? formatDateTime(r.recovered_at) : <StatusBadge tone="bad">Still down</StatusBadge>) },
+            { key: 'dur', label: 'Downtime', render: (r) => (r.recovered_at ? duration(r.duration_sec) : ago(r.down_since)) },
+            { key: 'emails', label: 'Emails', render: (r) => <span>{r.emails_sent}{r.emails_failed ? <span className="ml-1 text-[11px] text-[#C0283C]">({r.emails_failed} failed)</span> : null}</span> }
+          ]} />
+        </div>
+      </Card>
+      <MonitorEdit site={edit} onClose={() => setEdit(null)} />
+      <IncidentEmails id={incId} onClose={() => setIncId(null)} />
+    </motion.div>
+  );
+};
+
+const MonitorEdit = ({ site, onClose }) => {
+  const [form, setForm] = useState(null);
+  useEffect(() => { if (site) setForm({ monitorEnabled: site.monitor_enabled, monitorPorts: site.monitor_ports || '' }); }, [site]);
+  const save = useAction((b) => put(`/sites/${site.id}/monitor`, b), { onSuccess: onClose });
+  return (
+    <Modal open={Boolean(site)} onClose={onClose} title={site ? `Link monitoring · ${site.code}` : ''}>
+      {form && site && (
+        <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); save.mutate(form); }}>
+          <label className="flex items-center gap-2 text-sm text-ink-2"><input type="checkbox" checked={form.monitorEnabled} onChange={(e) => setForm({ ...form, monitorEnabled: e.target.checked })} /> Monitor this link</label>
+          <p className="text-[12.5px] text-muted">Pinged IP: <span className="font-medium text-ink-2">{site.target_ip || 'none recorded'}</span>{site.target_source === 'WAN' ? ' (WAN IP — no static IP recorded)' : ''}. To change it, edit the site's Static IP in Live Sites → Edit details.</p>
+          <Field label="TCP ports to try when ping is blocked" hint="Leave empty to use the company default from Settings, e.g. 80,443,8291">
+            <input className={inputClass} value={form.monitorPorts} onChange={(e) => setForm({ ...form, monitorPorts: e.target.value })} placeholder="80,443,8291" />
+          </Field>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="ghost" onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={save.isPending}>{save.isPending && <Loader2 className="h-4 w-4 animate-spin" />} Save</Button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+};
+
+const KIND_LABEL = { DOWN: 'Link down', REMINDER: 'Still down', RECOVERED: 'Recovered' };
+const IncidentEmails = ({ id, onClose }) => {
+  const { data, isLoading, error } = useApi(id ? `/agents/link-monitor/incidents/${id}/emails` : null);
+  return (
+    <Modal open={Boolean(id)} onClose={onClose} title="Link alert emails" width="max-w-[620px]">
+      {isLoading && <Loading />}
+      {error && <ErrorBox error={error} />}
+      {data && !data.length && <p className="text-sm text-muted">No email was sent for this outage (no recipient was set).</p>}
+      {data && data.map((m) => (
+        <div key={m.id} className="mb-4 space-y-2">
+          <KV items={[['Email', `${KIND_LABEL[m.kind] || m.kind}${m.kind === 'REMINDER' ? ` #${m.seq}` : ''} · ${formatDateTime(m.created_at)}`], ['To', m.recipients], ['Delivery', m.status === 'SENT' && m.transport === 'OUTBOX' ? 'Saved to server outbox (SMTP not set up)' : m.status]]} />
+          <p className="text-sm font-semibold text-ink">{m.subject}</p>
+          <pre className="whitespace-pre-wrap rounded-xl bg-brand-50/60 p-4 font-sans text-[13px] leading-relaxed text-ink-2">{m.body}</pre>
+          {m.last_error && <ErrorBox error={m.last_error} />}
+        </div>
+      ))}
+    </Modal>
+  );
+};
+
 // ─────────────────────────── Invoices & payments ───────────────────────────
 
 const InvoicesAndPayments = () => {
@@ -461,15 +601,19 @@ const Settings = () => {
   const { data, isLoading, error } = useApi('/agents/settings');
   const [form, setForm] = useState(null);
   useEffect(() => { if (data) setForm({ reminderEmails: data.reminder_emails, remindersEnabled: data.reminders_enabled, overdueAlertsEnabled: data.overdue_alerts_enabled, reminderDaysBefore: data.reminder_days_before,
-    invoiceSendEnabled: data.invoice_send_enabled ?? true, invoiceSendDaysBefore: data.invoice_send_days_before ?? 7, invoiceSendRepeatDays: data.invoice_send_repeat_days ?? 3 }); }, [data]);
+    invoiceSendEnabled: data.invoice_send_enabled ?? true, invoiceSendDaysBefore: data.invoice_send_days_before ?? 7, invoiceSendRepeatDays: data.invoice_send_repeat_days ?? 3,
+    monitorEnabled: data.monitor_enabled ?? true, monitorEmails: data.monitor_emails || '', monitorGraceMinutes: data.monitor_grace_minutes ?? 15,
+    monitorIntervalSeconds: data.monitor_interval_seconds ?? 60, monitorRepeatHours: data.monitor_repeat_hours ?? 4, monitorDefaultPorts: data.monitor_default_ports ?? '80,443,8291,22' }); }, [data]);
   const save = useAction((b) => put('/agents/settings', b));
+  const testMail = useAction(() => post('/agents/link-monitor/test-email'));
   if (isLoading || !form) return <Loading />;
   if (error) return <ErrorBox error={error} />;
   return (
     <Card className="max-w-2xl">
       <CardTitle>Alert settings</CardTitle>
       <p className="mt-1 text-[12.5px] text-muted">The agents run every day at 7:00 AM India time. Alerts go only to these company addresses — never to clients.</p>
-      <form className="mt-4 space-y-4" onSubmit={(e) => { e.preventDefault(); save.mutate({ ...form, reminderDaysBefore: Number(form.reminderDaysBefore), invoiceSendDaysBefore: Number(form.invoiceSendDaysBefore), invoiceSendRepeatDays: Number(form.invoiceSendRepeatDays) }); }}>
+      <form className="mt-4 space-y-4" onSubmit={(e) => { e.preventDefault(); save.mutate({ ...form, reminderDaysBefore: Number(form.reminderDaysBefore), invoiceSendDaysBefore: Number(form.invoiceSendDaysBefore), invoiceSendRepeatDays: Number(form.invoiceSendRepeatDays),
+        monitorGraceMinutes: Number(form.monitorGraceMinutes), monitorIntervalSeconds: Number(form.monitorIntervalSeconds), monitorRepeatHours: Number(form.monitorRepeatHours), monitorDefaultPorts: form.monitorDefaultPorts.replace(/\s+/g, '') }); }}>
         <Field label="Alert email recipients" hint={`Separate with commas. ${data.effective_recipients.length && !form.reminderEmails ? `Using company contact: ${data.effective_recipients.join(', ')}` : ''}`}>
           <input className={inputClass} value={form.reminderEmails} disabled={!canEdit} onChange={(e) => setForm({ ...form, reminderEmails: e.target.value })} placeholder="accounts@superlink.in, owner@superlink.in" />
         </Field>
@@ -490,6 +634,31 @@ const Settings = () => {
           </div>
           <label className="mt-2 flex items-center gap-2 text-sm text-ink-2"><input type="checkbox" checked={form.invoiceSendEnabled} disabled={!canEdit} onChange={(e) => setForm({ ...form, invoiceSendEnabled: e.target.checked })} /> Send invoice send alerts</label>
         </div>
+        <div className="border-t border-line pt-4">
+          <p className="text-sm font-semibold text-ink">Link Monitor (live static-IP sites)</p>
+          <p className="mt-0.5 text-[12px] text-muted">Every live site with static IPs is pinged from the server. If it stays down longer than the grace period, a fault is opened on the site and these addresses are emailed; another email goes out when it is back.</p>
+          <Field className="mt-3" label="Link alert recipients" hint={`Separate with commas. Empty = same as the payment alert recipients${!form.monitorEmails && data.monitor_effective_recipients?.length ? ` (${data.monitor_effective_recipients.join(', ')})` : ''}.`}>
+            <input className={inputClass} value={form.monitorEmails} disabled={!canEdit} onChange={(e) => setForm({ ...form, monitorEmails: e.target.value })} placeholder="noc@superlink.in, support@superlink.in" />
+          </Field>
+          <div className="mt-3 flex flex-wrap gap-4">
+            <Field label="Alert after down for (minutes)" hint="Default 15 · 5–240">
+              <input type="number" min={5} max={240} className={`${inputClass} max-w-[120px]`} value={form.monitorGraceMinutes} disabled={!canEdit} onChange={(e) => setForm({ ...form, monitorGraceMinutes: e.target.value })} />
+            </Field>
+            <Field label="Check every (seconds)" hint="Default 60 · 30–900">
+              <input type="number" min={30} max={900} className={`${inputClass} max-w-[120px]`} value={form.monitorIntervalSeconds} disabled={!canEdit} onChange={(e) => setForm({ ...form, monitorIntervalSeconds: e.target.value })} />
+            </Field>
+            <Field label="Remind while down, every (hours)" hint="Default 4 · 0 = off">
+              <input type="number" min={0} max={48} className={`${inputClass} max-w-[120px]`} value={form.monitorRepeatHours} disabled={!canEdit} onChange={(e) => setForm({ ...form, monitorRepeatHours: e.target.value })} />
+            </Field>
+          </div>
+          <Field className="mt-3" label="TCP ports to try when ping is blocked" hint="Default for all sites; a site can have its own (Link Monitor tab). A connection accepted or refused both mean the site is up.">
+            <input className={`${inputClass} max-w-[260px]`} value={form.monitorDefaultPorts} disabled={!canEdit} onChange={(e) => setForm({ ...form, monitorDefaultPorts: e.target.value })} placeholder="80,443,8291,22" />
+          </Field>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-sm text-ink-2"><input type="checkbox" checked={form.monitorEnabled} disabled={!canEdit} onChange={(e) => setForm({ ...form, monitorEnabled: e.target.checked })} /> Monitor live links and send link alerts</label>
+            {canEdit && <Button type="button" size="sm" variant="outline" disabled={testMail.isPending} title="Save first if you changed the recipients" onClick={() => testMail.mutate()}>{testMail.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />} Send test email</Button>}
+          </div>
+        </div>
         <KV items={[['Email server (SMTP)', data.smtp_configured ? 'Configured' : 'Not configured — emails saved to server outbox'], ['AI chat', data.assistant_configured ? `Configured · ${data.assistant_provider}` : 'Not configured (GEMINI_API_KEY or ANTHROPIC_API_KEY)']]} />
         {canEdit ? <div className="flex justify-end"><Button type="submit" disabled={save.isPending}>{save.isPending && <Loader2 className="h-4 w-4 animate-spin" />} Save settings</Button></div>
           : <NextStep>Only the company admin can change alert settings.</NextStep>}
@@ -500,7 +669,7 @@ const Settings = () => {
 
 // ─────────────────────────── Page ───────────────────────────
 
-const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'assistant', label: 'AI Assistant' }, { id: 'tracking', label: 'Invoices & Payments' }, { id: 'invoice-alerts', label: 'Invoice send alerts' }, { id: 'alerts', label: 'Email history' }, { id: 'settings', label: 'Settings' }];
+const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'assistant', label: 'AI Assistant' }, { id: 'tracking', label: 'Invoices & Payments' }, { id: 'invoice-alerts', label: 'Invoice send alerts' }, { id: 'link-monitor', label: 'Link Monitor' }, { id: 'alerts', label: 'Email history' }, { id: 'settings', label: 'Settings' }];
 
 export const AgentsPage = () => {
   const user = useSelector((s) => s.auth.user);
@@ -517,6 +686,7 @@ export const AgentsPage = () => {
       {tab === 'assistant' && <Assistant configured={ov.data?.assistant_configured} />}
       {tab === 'tracking' && <InvoicesAndPayments />}
       {tab === 'invoice-alerts' && <InvoiceSendAlerts />}
+      {tab === 'link-monitor' && <LinkMonitor />}
       {tab === 'alerts' && <RecentAlerts onOpen={setEmailId} />}
       {tab === 'settings' && <Settings />}
       <EmailPreview id={emailId} onClose={() => setEmailId(null)} />

@@ -60,6 +60,11 @@ services:
       ALERT_EMAILS: ${ALERT_EMAILS:-}
       REMINDER_HOUR: ${REMINDER_HOUR:-7}
       AGENT_SCHEDULER_MINUTES: ${AGENT_SCHEDULER_MINUTES:-10}
+      # Link Monitor base tick in seconds (0 = off); per-company interval / grace / recipients are set in AI Agents -> Settings
+      LINK_MONITOR_SECONDS: ${LINK_MONITOR_SECONDS:-30}
+    # lets the non-root node user send ICMP echo (ping) without NET_RAW
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
     volumes:
       - uploads:/app/uploads
     expose:

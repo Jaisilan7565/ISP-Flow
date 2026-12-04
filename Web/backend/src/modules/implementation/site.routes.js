@@ -139,6 +139,61 @@ router.get('/register', requirePerm('implementation.view'), ah(async (req, res) 
   return sendSuccess(res, out);
 }));
 
+/**
+ * Link Alerts: everything critical about running links in one place.
+ *   DOWN   — a fault (ticket) is open and the link is not answering (or is not monitored)
+ *   CHECK  — a ticket is still open but the Link Monitor sees the link answering again: confirm and close it
+ *   GRACE  — the Link Monitor sees the link down, but not yet for the grace period (no ticket / email yet)
+ */
+const MONITORED_SQL = `s.monitor_enabled AND COALESCE(s.static_ip_count, 0) > 0 AND COALESCE(NULLIF(s.static_ip_block, ''), NULLIF(s.wan_ip, '')) IS NOT NULL`;
+const ALERT_STATE_SQL = `CASE WHEN f.id IS NOT NULL AND s.link_state = 'UP' AND ${MONITORED_SQL} THEN 'CHECK'
+                              WHEN f.id IS NOT NULL THEN 'DOWN' ELSE 'GRACE' END`;
+const ALERTS_FROM = `
+    FROM sites s
+    LEFT JOIN site_faults f ON f.site_id = s.id AND f.restored_at IS NULL
+   WHERE s.tenant_id = $1 AND s.status = 'LIVE' AND (f.id IS NOT NULL OR (s.link_state = 'DOWN' AND ${MONITORED_SQL}))`;
+
+router.get('/alerts/count', requirePerm('implementation.view'), ah(async (req, res) => {
+  const r = await db.one(`SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE ${ALERT_STATE_SQL} = 'DOWN')::int AS down,
+                                 COUNT(*) FILTER (WHERE ${ALERT_STATE_SQL} = 'GRACE')::int AS grace, COUNT(*) FILTER (WHERE ${ALERT_STATE_SQL} = 'CHECK')::int AS to_close ${ALERTS_FROM}`, [req.tenantId]);
+  return sendSuccess(res, r);
+}));
+
+router.get('/alerts', requirePerm('implementation.view'), ah(async (req, res) => {
+  const t = req.tenantId;
+  const open = await db.many(
+    `SELECT ${ALERT_STATE_SQL} AS alert_state, s.id AS site_id, s.code, s.site_name, s.circuit_id, s.wan_ip, s.static_ip_block,
+            s.link_state, s.link_down_since, s.link_checked_at, s.link_method, (${MONITORED_SQL}) AS monitored,
+            c.name AS customer_name, v.name AS isp_name, v.id AS vendor_id,
+            f.id AS fault_id, f.reported_at, f.docket_no, f.description, u.name AS reported_by_name,
+            li.id AS incident_id, li.reminder_count,
+            (SELECT COUNT(*) FROM link_alert_mails m WHERE m.incident_id = li.id AND m.status = 'SENT')::int AS emails_sent,
+            EXISTS (SELECT 1 FROM link_incidents x WHERE x.fault_id = f.id) AS auto_detected
+       FROM sites s
+       JOIN customers c ON c.id = s.customer_id
+       LEFT JOIN vendors v ON v.id = s.vendor_id
+       LEFT JOIN site_faults f ON f.site_id = s.id AND f.restored_at IS NULL
+       LEFT JOIN users u ON u.id = f.reported_by
+       LEFT JOIN link_incidents li ON li.site_id = s.id AND li.recovered_at IS NULL
+      WHERE s.tenant_id = $1 AND s.status = 'LIVE' AND (f.id IS NOT NULL OR (s.link_state = 'DOWN' AND ${MONITORED_SQL}))
+      ORDER BY CASE ${ALERT_STATE_SQL} WHEN 'DOWN' THEN 0 WHEN 'GRACE' THEN 1 ELSE 2 END, COALESCE(f.reported_at, s.link_down_since)`, [t]);
+  const recent = await db.many(
+    `SELECT f.id, f.site_id, s.code, s.site_name, c.name AS customer_name, v.name AS isp_name, f.reported_at, f.restored_at, f.docket_no, f.description, f.cause,
+            GREATEST(0, EXTRACT(EPOCH FROM (f.restored_at - f.reported_at)))::int AS duration_sec, ru.name AS restored_by_name,
+            EXISTS (SELECT 1 FROM link_incidents x WHERE x.fault_id = f.id) AS auto_detected
+       FROM site_faults f JOIN sites s ON s.id = f.site_id JOIN customers c ON c.id = s.customer_id LEFT JOIN vendors v ON v.id = f.vendor_id
+       LEFT JOIN users ru ON ru.id = f.restored_by
+      WHERE f.tenant_id = $1 AND f.restored_at IS NOT NULL AND f.restored_at > NOW() - INTERVAL '30 days'
+      ORDER BY f.restored_at DESC LIMIT 200`, [t]);
+  const stats = await db.one(
+    `SELECT (SELECT COUNT(*) FROM sites s WHERE s.tenant_id = $1 AND s.status = 'LIVE' AND ${MONITORED_SQL})::int AS monitored,
+            COUNT(*)::int AS restored_30d,
+            COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM (f.restored_at - f.reported_at))) / 60), 0)::int AS avg_restore_min
+       FROM site_faults f WHERE f.tenant_id = $1 AND f.restored_at > NOW() - INTERVAL '30 days'`, [t]);
+  const settings = await require('../agents/linkMonitor').getSettings(t);
+  return sendSuccess(res, { open, recent, stats, grace_minutes: settings.monitor_grace_minutes, monitor_enabled: settings.monitor_enabled });
+}));
+
 router.get('/:id', requirePerm('implementation.view'), ah(async (req, res) => sendSuccess(res, await detailFor(req, req.params.id))));
 
 const logSite = (c, req, s, action, message, meta) =>
@@ -289,6 +344,9 @@ router.post('/:id/blockers/:blockerId/resolve', canDeliver, validate(Joi.object(
   return sendSuccess(res, await detailFor(req, s.id), 'Pending item resolved');
 }));
 
+/** IPs are stored plain: "103.24.12.17/30" → "103.24.12.17" (the form may still paste a /prefix) */
+const plainIp = (v) => (v === undefined || v === null ? v : String(v).split('/')[0].trim());
+
 router.post('/:id/live', canDeliver, validate(Joi.object({
   liveDate: Joi.date().iso().custom(notFuture).required(),
   circuitId: Joi.string().trim().max(64).required(),
@@ -317,6 +375,8 @@ router.post('/:id/live', canDeliver, validate(Joi.object({
   if (s.static_ip_count > 0 && !n(b.staticIpBlock)) {
     throw ApiError.badRequest(`Enter the static IP block allotted (${s.static_ip_count} IPs needed)`, [{ field: 'staticIpBlock', message: `Enter the static IP block allotted (${s.static_ip_count} IPs needed)` }]);
   }
+  b.wanIp = plainIp(b.wanIp);
+  b.staticIpBlock = plainIp(b.staticIpBlock);
   const invoices = await db.tx(async (c) => {
     const site = await c.one(
       `UPDATE sites SET status = 'LIVE', live_date = $2, circuit_id = $3, wan_ip = $4, subnet_mask = $5, gateway_ip = $6, primary_dns = $7, secondary_dns = $8,
@@ -513,6 +573,105 @@ router.post('/:id/faults/:faultId/restore', canDeliver, validate(Joi.object({
     await logSite(c, req, s, 'SITE_RESTORED', `${s.code} link restored after ${Math.floor(mins / 60)} h ${mins % 60} min — ${req.body.cause}`);
   });
   return sendSuccess(res, await detailFor(req, s.id), `Link restored (down ${Math.floor(mins / 60)} h ${mins % 60} min)`);
+}));
+
+/**
+ * Edit a live (or disconnected) site's details: circuit, IPs, DNS, MRTG, acceptance test, client site ID, contact at site, address.
+ * Live date, prices and the static IP count are NOT edited here — they change billing (renew / bandwidth-price change / reconnect).
+ */
+const DETAIL_FIELDS = [
+  // body key, column, label, is an IP
+  ['circuitId', 'circuit_id', 'Circuit ID'], ['wanIp', 'wan_ip', 'WAN IP', true], ['subnetMask', 'subnet_mask', 'Subnet mask'],
+  ['gatewayIp', 'gateway_ip', 'Gateway', true], ['primaryDns', 'primary_dns', 'Primary DNS', true], ['secondaryDns', 'secondary_dns', 'Secondary DNS', true],
+  ['staticIpBlock', 'static_ip_block', 'Static IPs', true], ['latencyMs', 'latency_ms', 'Latency'], ['packetLossPct', 'packet_loss_pct', 'Packet loss'],
+  ['mrtgUrl', 'mrtg_url', 'MRTG URL'], ['atSignoffDate', 'at_signoff_date', 'AT sign-off date'], ['atSignedBy', 'at_signed_by', 'AT signed by'],
+  ['remarks', 'live_remarks', 'Remarks'], ['clientSiteRef', 'client_site_ref', "Client's site ID"], ['siteContactName', 'site_contact_name', 'Contact at site'],
+  ['siteContactPhone', 'site_contact_phone', 'Contact phone'], ['address', 'address', 'Address']
+];
+
+router.put('/:id/details', canDeliver, validate(Joi.object({
+  circuitId: Joi.string().trim().min(1).max(64).required(),
+  wanIp: R.ipv4Cidr().required(),
+  subnetMask: R.optional(R.ipv4()),
+  gatewayIp: R.optional(R.ipv4Cidr()),
+  primaryDns: R.optional(R.ipv4()),
+  secondaryDns: R.optional(R.ipv4()),
+  staticIpBlock: R.optional(R.ipv4Cidr()),
+  latencyMs: Joi.number().min(0).max(10000).allow(null, ''),
+  packetLossPct: Joi.number().min(0).max(100).allow(null, ''),
+  mrtgUrl: R.optional(R.url()),
+  atSignoffDate: R.pastDate().required(),
+  atSignedBy: Joi.string().trim().max(128).required(),
+  remarks: Joi.string().allow('', null).max(2000),
+  clientSiteRef: Joi.string().trim().allow('', null).max(64),
+  siteContactName: Joi.string().trim().allow('', null).max(128),
+  siteContactPhone: R.optional(R.phone()),
+  address: Joi.string().trim().allow('', null).max(1000)
+})), ah(async (req, res) => {
+  const s = await load(req.tenantId, req.params.id);
+  assertOwner(req, s);
+  assertStatus(s, ['LIVE', 'TERMINATED'], 'edit live details');
+  const b = req.body;
+  const signoff = b.atSignoffDate.toISOString().slice(0, 10);
+  if (s.work_start_date && signoff < s.work_start_date) throw ApiError.badRequest('AT sign-off date cannot be before the work start date', [{ field: 'atSignoffDate', message: 'Before the work start date' }]);
+  const blank = (v) => (v === '' || v === undefined ? null : v);
+  const next = {};
+  for (const [key, col, , ip] of DETAIL_FIELDS) {
+    // a field not sent keeps its value; sent empty clears it
+    next[col] = key === 'atSignoffDate' ? signoff : b[key] === undefined ? s[col] : blank(ip ? plainIp(b[key]) : b[key]);
+  }
+  if (!(s.static_ip_count > 0)) next.static_ip_block = null;
+  if (s.static_ip_count > 0 && !next.static_ip_block) throw ApiError.badRequest(`Enter the static IPs allotted (${s.static_ip_count} IPs)`, [{ field: 'staticIpBlock', message: 'Required for this site' }]);
+  const shown = (col, v) => {
+    if (v === null || v === undefined || v === '') return '—';
+    if (v instanceof Date) return v.toISOString().slice(0, 10);
+    if (col === 'latency_ms' || col === 'packet_loss_pct') return String(Number(v)); // NUMERIC comes back as "12.00"
+    return col === 'at_signoff_date' ? String(v).slice(0, 10) : String(v);
+  };
+  const changes = DETAIL_FIELDS.filter(([, col]) => shown(col, s[col]) !== shown(col, next[col]))
+    .map(([, col, label]) => `${label} ${shown(col, s[col])} → ${shown(col, next[col])}`);
+  if (!changes.length) return sendSuccess(res, await detailFor(req, s.id), 'No changes');
+  const cols = Object.keys(next);
+  // a new address to check: restart the Link Monitor state for this site
+  const { targetIp } = require('../agents/linkMonitor');
+  const targetChanged = targetIp(s) !== targetIp({ ...s, ...next });
+  await db.tx(async (c) => {
+    await c.query(`UPDATE sites SET ${cols.map((k, i) => `${k} = $${i + 2}`).join(', ')}${targetChanged ? ", link_state = 'UNKNOWN', link_down_since = NULL" : ''}, updated_at = NOW() WHERE id = $1`,
+      [s.id, ...cols.map((k) => next[k])]);
+    await logSite(c, req, s, 'SITE_DETAILS_UPDATED', `${s.code} details updated: ${changes.join('; ')}`.slice(0, 4000));
+  });
+  return sendSuccess(res, await detailFor(req, s.id), `Site details saved (${changes.length} change${changes.length === 1 ? '' : 's'})`);
+}));
+
+/** Add / correct the ISP's docket (complaint) number on a fault — e.g. on a fault opened automatically by the Link Monitor */
+router.put('/:id/faults/:faultId/docket', canDeliver, validate(Joi.object({
+  docketNo: Joi.string().trim().max(64).allow('').required()
+})), ah(async (req, res) => {
+  const s = await load(req.tenantId, req.params.id);
+  assertOwner(req, s);
+  const f = await db.one('SELECT id, docket_no FROM site_faults WHERE id = $1 AND site_id = $2', [req.params.faultId, s.id]);
+  if (!f) throw ApiError.notFound('Fault');
+  await db.tx(async (c) => {
+    await c.query('UPDATE site_faults SET docket_no = $2 WHERE id = $1', [f.id, req.body.docketNo || null]);
+    await logSite(c, req, s, 'SITE_FAULT_DOCKET', `${s.code} fault docket ${req.body.docketNo ? `set to ${req.body.docketNo}` : 'cleared'}${f.docket_no ? ` (was ${f.docket_no})` : ''}`);
+  });
+  return sendSuccess(res, { id: f.id, docket_no: req.body.docketNo || null }, req.body.docketNo ? `Docket ${req.body.docketNo} saved` : 'Docket cleared');
+}));
+
+/* ---------------- Link Monitor per site: on/off and TCP ports (default: company setting). The static IP is what is pinged. ---------------- */
+router.put('/:id/monitor', requirePerm('settings.manage'), validate(Joi.object({
+  monitorEnabled: Joi.boolean().required(),
+  monitorPorts: Joi.string().trim().allow('', null).max(64).pattern(/^\d{1,5}(\s*,\s*\d{1,5})*$/).messages({ 'string.pattern.base': 'Ports: numbers separated by commas, e.g. 80,443,8291' })
+})), ah(async (req, res) => {
+  const s = await load(req.tenantId, req.params.id);
+  const ports = req.body.monitorPorts ? req.body.monitorPorts.split(',').map((p) => Number(p.trim())) : [];
+  if (ports.some((p) => !(p > 0 && p < 65536))) throw ApiError.badRequest('Ports must be between 1 and 65535', [{ field: 'monitorPorts', message: 'Out of range' }]);
+  await db.tx(async (c) => {
+    await c.query('UPDATE sites SET monitor_enabled = $2, monitor_ports = $3 WHERE id = $1',
+      [s.id, req.body.monitorEnabled, ports.length ? ports.join(',') : null]);
+    await logSite(c, req, s, 'LINK_MONITOR_SITE', `${s.code} link monitoring ${req.body.monitorEnabled ? 'on' : 'off'}${ports.length ? ` — ports ${ports.join(',')}` : ''}`);
+  });
+  return sendSuccess(res, { id: s.id, monitor_enabled: req.body.monitorEnabled, monitor_ports: ports.join(',') || null }, 'Link monitoring updated');
 }));
 
 guardIds(router, ['id', 'blockerId', 'faultId']);

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Pencil, MapPin, Trash2 } from 'lucide-react';
+import { Pencil, MapPin, Trash2, Phone, Mail } from 'lucide-react';
 import { Button, Status } from '../../components/common/ui';
 import { FormikForm, TextField, NumberField, DateField, SelectField } from '../../components/form/FormKit';
 import { R, MSG, yup } from '../../validation/rules';
@@ -75,7 +75,7 @@ const IspBills = ({ v, bills, sites, canEnter }) => {
  * where it was surveyed, what its live links cost per month and what we owe it.
  * Prices and payables show only for roles allowed to see them (the API leaves them out otherwise).
  */
-export const VendorDrawer = ({ id, onClose, onEdit }) => {
+export const VendorDrawer = ({ id, onClose, onEdit, stacked = false }) => {
   const dispatch = useDispatch();
   const user = useSelector((s) => s.auth.user);
   const { data, isLoading, error } = useApi(id ? `/admin/vendors/${id}/overview` : null);
@@ -88,7 +88,7 @@ export const VendorDrawer = ({ id, onClose, onEdit }) => {
   const site360 = (fid) => dispatch(openLifecycle(fid));
 
   return (
-    <Drawer open={Boolean(id)} onClose={onClose} label="ISP / vendor" width="sm:w-[820px]">
+    <Drawer open={Boolean(id)} onClose={onClose} label="ISP / vendor" width="sm:w-[820px]" stacked={stacked}>
       {isLoading || !data ? (error ? <ErrorBox error={error} /> : <Loading />) : (
         <div>
           <div className="flex flex-wrap items-center gap-2 pr-10">
@@ -98,6 +98,17 @@ export const VendorDrawer = ({ id, onClose, onEdit }) => {
           <h2 className="mt-2 text-xl font-semibold text-ink">{v.name}</h2>
           <p className="text-sm text-muted">{[v.gstin || 'No GSTIN', [v.city, v.state].filter(Boolean).join(', '), `${v.payment_terms_days} days payment terms`].filter(Boolean).join(' · ')}</p>
           {onEdit && hasPerm(user, 'masters.manage') && <div className="mt-3"><Button size="sm" variant="outline" onClick={() => onEdit(v)}><Pencil className="h-3.5 w-3.5" /> Edit {v.vendor_type === 'ISP' ? 'ISP' : 'vendor'}</Button></div>}
+
+          <Section title="Contact & address">
+            <KV cols={2} items={[
+              ['Contact person', v.contact_name || '—'],
+              ['Phone', v.contact_phone ? <a key="p" href={`tel:${v.contact_phone.replace(/[^\d+]/g, '')}`} className="inline-flex items-center gap-1 font-medium text-brand-700 hover:underline"><Phone className="h-3 w-3" />{v.contact_phone}</a> : '—'],
+              ['Email', v.contact_email ? <a key="e" href={`mailto:${v.contact_email}`} className="inline-flex items-center gap-1 font-medium text-brand-700 hover:underline"><Mail className="h-3 w-3" />{v.contact_email}</a> : '—'],
+              ['Address', <span key="a">{[v.address, v.city, v.state, v.pincode].filter(Boolean).join(', ') || '—'}{v.maps_url && <a href={v.maps_url} target="_blank" rel="noreferrer" className="ml-1.5 inline-flex items-center gap-0.5 text-brand-700 underline"><MapPin className="h-3 w-3" />Map</a>}</span>],
+              v.bank_details && ['Bank details', v.bank_details]
+            ]} />
+            {v.notes && <p className="mt-3 whitespace-pre-line rounded-xl bg-panel p-3 text-xs text-ink-2">{v.notes}</p>}
+          </Section>
 
           <Section title="At a glance">
             <KV cols={4} items={[
@@ -169,14 +180,6 @@ export const VendorDrawer = ({ id, onClose, onEdit }) => {
             </Section>
           )}
 
-          <Section title="Contact & address">
-            <KV cols={2} items={[
-              ['Contact', [v.contact_name, v.contact_phone, v.contact_email].filter(Boolean).join(' · ') || '—'],
-              ['Address', <span key="a">{[v.address, v.city, v.state, v.pincode].filter(Boolean).join(', ') || '—'}{v.maps_url && <a href={v.maps_url} target="_blank" rel="noreferrer" className="ml-1.5 inline-flex items-center gap-0.5 text-brand-700 underline"><MapPin className="h-3 w-3" />Map</a>}</span>],
-              v.bank_details && ['Bank details', v.bank_details]
-            ]} />
-            {v.notes && <p className="mt-3 whitespace-pre-line rounded-xl bg-panel p-3 text-xs text-ink-2">{v.notes}</p>}
-          </Section>
         </div>
       )}
     </Drawer>
