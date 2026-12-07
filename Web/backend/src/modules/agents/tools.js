@@ -66,6 +66,13 @@ const TOOLS = [
     input_schema: obj({ status: { type: 'string', enum: ['OPEN', 'DONE', 'CLOSED'] }, limit: { type: 'integer', minimum: 1, maximum: 200 } }),
     run: (ctx, i) => require('./invoiceSend').list(ctx.tenantId, { status: i.status, limit: i.limit })
   },
+  // ── Agent 5: ISP Invoice Alerts ──
+  {
+    agent: 'ISP_INVOICE_ALERTS', perm: 'billing.view', name: 'get_isp_invoice_alerts',
+    description: 'Renewal invoices expected FROM the ISPs (vendors) for each site. An alert opens 3 days before a site renewal and the team is emailed again every 3 days until the ISP bill is recorded (ISPs & Vendors → Record an ISP bill) or someone clicks Mark received. Returns site, client, ISP name, renewal date, days to renewal, expected ISP amount (incl. GST), ISP payment due date, emails sent, and the ISP invoice number/amount/date once received. status: OPEN (not received yet), RECEIVED, CLOSED (site disconnected).',
+    input_schema: obj({ status: { type: 'string', enum: ['OPEN', 'RECEIVED', 'CLOSED'] }, limit: { type: 'integer', minimum: 1, maximum: 200 } }),
+    run: (ctx, i) => require('./ispInvoice').list(ctx.tenantId, { status: i.status, limit: i.limit })
+  },
   // ── Agent 3: Payment Records ──
   {
     agent: 'PAYMENT_RECORDS', perm: 'billing.view', name: 'get_payment_records',

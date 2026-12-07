@@ -374,6 +374,83 @@ test('Manual reminder · a double click sends one email', async () => {
   assert.equal(outbox.length, 1);
 });
 
+test('ISP invoice alerts · 3 days before renewal, repeat every 3 days, stop on Mark received', async () => {
+  const billingEngine = require('../src/modules/billing/billing.engine');
+  const ispInvoice = require('../src/modules/agents/ispInvoice');
+  const site = async (name) => one('SELECT * FROM sites WHERE site_name = $1', [name]);
+  const mailsFor = (siteId) => query('SELECT m.send_no, m.subject, m.status FROM isp_invoice_mails m JOIN isp_invoice_alerts a ON a.id = m.alert_id WHERE a.site_id = $1 ORDER BY m.send_no', [siteId]).then((r) => r.rows || r);
+  const alertFor = (siteId) => one('SELECT * FROM isp_invoice_alerts WHERE site_id = $1', [siteId]);
+  const run = (date) => ispInvoice.runIspInvoiceAlerts(tenantId, { trigger: 'MANUAL', date });
+
+  // HDFC Koramangala Branch: ISP Bharti Airtel, ISP MRC ₹7,000 monthly → expected ₹8,260 incl. 18% GST
+  const a = await site('HDFC Koramangala Branch');
+  const renewal = billingEngine.cycleStart(a, Number(a.last_cycle_no) + 1);
+  const d0 = addDays(renewal, -3);
+  assert.equal((await run(addDays(d0, -1))).sent.filter((x) => x.site === a.code).length, 0, '4 days before: nothing yet');
+  outbox.length = 0;
+  const s1 = await run(d0);
+  assert.deepEqual(s1.sent.filter((x) => x.site === a.code).map((x) => x.email_no), [1], '3 days before: first email');
+  const m1 = outbox.find((m) => m.subject.includes(a.code));
+  assert.ok(m1.to.includes('accounts@superlink.test'), 'goes to the configured recipients');
+  assert.match(m1.subject, /^ISP invoice check – Bharti Airtel – /);
+  for (const line of ['ISP Name: Bharti Airtel', 'Client Name: HDFC Bank', `Site: ${a.code} – HDFC Koramangala Branch`, 'renews in 3 days',
+    'renewal invoice from the ISP', 'Expected ISP Amount (incl. GST): ₹8,260', 'ISP Payment Due By:', 'Record an ISP bill', 'Mark received', 'sent again in 3 days']) {
+    assert.ok(m1.text.includes(line), `email contains "${line}"`);
+  }
+
+  // re-runs on the same day and the next two days: no new email
+  for (const d of [d0, addDays(d0, 1), addDays(d0, 2)]) await run(d);
+  assert.equal((await mailsFor(a.id)).length, 1, 'no duplicate on re-run / before 3 days');
+
+  // no response → 3 days later the 2nd email
+  const s2 = await run(addDays(d0, 3));
+  assert.deepEqual(s2.sent.filter((x) => x.site === a.code).map((x) => x.email_no), [2]);
+  assert.match((await mailsFor(a.id))[1].subject, /^Reminder 2: ISP invoice not received yet – Bharti Airtel – /);
+
+  // permissions: operations cannot mark received; billing can, with the ISP's invoice details
+  const alert = await alertFor(a.id);
+  const ops = await login('ops@techglora.local');
+  assert.equal((await api('POST', `/agents/isp-invoice-alerts/${alert.id}/received`, ops, {})).status, 403);
+  const billing = await login('billing@techglora.local');
+  const rec = await api('POST', `/agents/isp-invoice-alerts/${alert.id}/received`, billing, { invoiceNumber: 'AIRTEL/INV/7781', amount: 8260, invoiceDate: renewal, note: 'Received by email' });
+  assert.equal(rec.status, 200, rec.message);
+  assert.equal((await api('POST', `/agents/isp-invoice-alerts/${alert.id}/received`, billing, {})).status, 404, 'already received');
+  await run(addDays(d0, 6));
+  assert.equal((await mailsFor(a.id)).length, 2, 'Mark received stops the reminders');
+  const done = await alertFor(a.id);
+  assert.equal(done.status, 'RECEIVED'); assert.equal(done.done_via, 'MARKED_RECEIVED'); assert.equal(done.isp_invoice_number, 'AIRTEL/INV/7781');
+
+  // ── HDFC Whitefield Branch (Reliance Jio): recording the ISP bill in the CRM closes the alert by itself ──
+  const g = await site('HDFC Whitefield Branch');
+  const rg = billingEngine.cycleStart(g, Number(g.last_cycle_no) + 1);
+  await run(addDays(rg, -3));
+  assert.equal((await mailsFor(g.id)).length, 1);
+  const vb = await api('POST', `/admin/vendors/${g.vendor_id}/bills`, billing, { billNumber: 'JIO/REN/0042', billDate: today(), periodFrom: rg, periodTo: addDays(rg, 29), amount: 6500, gstAmount: 1170, siteId: g.id });
+  assert.equal(vb.status, 201, vb.message);
+  const sg = await run(addDays(rg, -2));
+  assert.ok(sg.closed.some((x) => x.site === g.code && x.via === 'ISP_BILL_RECORDED'));
+  const gDone = await alertFor(g.id);
+  assert.equal(gDone.status, 'RECEIVED'); assert.equal(gDone.isp_invoice_number, 'JIO/REN/0042'); assert.equal(Number(gDone.isp_invoice_amount), 7670);
+  await run(addDays(rg, 0));
+  assert.equal((await mailsFor(g.id)).length, 1, 'no more emails after the ISP bill is recorded');
+
+  // list API, email preview, overview and settings
+  const list = await api('GET', '/agents/isp-invoice-alerts', billing);
+  assert.equal(list.status, 200);
+  const row = list.data.find((x) => x.site_code === a.code);
+  assert.equal(row.status, 'RECEIVED'); assert.equal(row.expected_amount, 8260); assert.equal(row.isp_invoice_amount, 8260); assert.ok(row.done_by_name);
+  const emails = await api('GET', `/agents/isp-invoice-alerts/${alert.id}/emails`, billing);
+  assert.equal(emails.data.length, 2);
+  const ov = await api('GET', '/agents/overview', billing);
+  assert.ok(Array.isArray(ov.data.isp_invoice_alerts_open));
+  const st = await api('GET', '/agents/settings', billing);
+  assert.equal(st.data.isp_invoice_days_before, 3); assert.equal(st.data.isp_invoice_repeat_days, 3); assert.equal(st.data.isp_invoice_enabled, true);
+  const admin = await login('admin@techglora.local');
+  const put = await api('PUT', '/agents/settings', admin, { reminderEmails: 'accounts@superlink.test', remindersEnabled: true, overdueAlertsEnabled: true, ispInvoiceDaysBefore: 5, ispInvoiceRepeatDays: 2 });
+  assert.equal(put.status, 200, put.message);
+  assert.equal(put.data.isp_invoice_days_before, 5); assert.equal(put.data.isp_invoice_repeat_days, 2);
+});
+
 // keep this test last: it deletes the company's data
 test('Clear all company data works with the agent tables and keeps the alert settings', async () => {
   const admin = await login('admin@techglora.local');
@@ -381,7 +458,7 @@ test('Clear all company data works with the agent tables and keeps the alert set
   const before = await one('SELECT reminder_emails FROM agent_settings WHERE tenant_id = $1', [tenantId]);
   const r = await api('POST', '/admin/data/clear', admin, { confirmName: name, password: 'Demo@1234' });
   assert.equal(r.status, 200, r.message);
-  for (const t of ['payment_reminders', 'agent_runs', 'invoice_send_mails', 'invoice_send_alerts', 'invoices']) {
+  for (const t of ['payment_reminders', 'agent_runs', 'invoice_send_mails', 'invoice_send_alerts', 'isp_invoice_mails', 'isp_invoice_alerts', 'invoices']) {
     assert.equal((await one(`SELECT COUNT(*)::int AS n FROM ${t} WHERE tenant_id = $1`, [tenantId])).n, 0, `${t} cleared`);
   }
   const after = await one('SELECT reminder_emails FROM agent_settings WHERE tenant_id = $1', [tenantId]);

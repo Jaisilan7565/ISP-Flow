@@ -19,6 +19,7 @@ const reminders = require('./reminders');
 const assistant = require('./assistant');
 const mailer = require('./mailer');
 const invoiceSend = require('./invoiceSend');
+const ispInvoice = require('./ispInvoice');
 const linkMonitor = require('./linkMonitor');
 
 router.use(authenticate, requireTenant);
@@ -56,6 +57,7 @@ router.get('/overview', requirePerm('billing.view'), ah(async (req, res) => {
     [t, today(), process.env.APP_TIMEZONE || 'Asia/Kolkata'])
   ]);
   const invoiceAlerts = await invoiceSend.list(t, { status: 'OPEN' });
+  const ispAlerts = await ispInvoice.list(t, { status: 'OPEN' });
   const recipients = await reminders.recipientsFor(t, settings);
   return sendSuccess(res, {
     today: today(),
@@ -67,6 +69,7 @@ router.get('/overview', requirePerm('billing.view'), ah(async (req, res) => {
     balances,
     reminders: reminderCounts,
     invoice_alerts_open: invoiceAlerts,
+    isp_invoice_alerts_open: ispAlerts,
     last_runs: lastRuns
   });
 }));
@@ -98,11 +101,13 @@ router.get('/balances', requirePerm('billing.view'), ah(async (req, res) => send
 router.post('/reminders/run', requirePerm('billing.manage'), ah(async (req, res) => {
   const s = await reminders.runDueAlerts(req.tenantId, { trigger: 'MANUAL', userId: req.user.id });
   const inv = await invoiceSend.runInvoiceSendAlerts(req.tenantId, { trigger: 'MANUAL', userId: req.user.id });
+  const isp = await ispInvoice.runIspInvoiceAlerts(req.tenantId, { trigger: 'MANUAL', userId: req.user.id });
   await reminders.runDailySummaries(req.tenantId, { trigger: 'MANUAL', userId: req.user.id });
   s.invoice_send = inv;
+  s.isp_invoice = isp;
   await activity.log(null, { tenantId: req.tenantId, userId: req.user.id, entityType: 'AI_AGENT', action: 'AI_ALERTS_RUN',
-    message: `Payment alert check run by ${req.user.name}: ${s.sent.length} sent, ${s.failed.length} failed, ${s.skipped_already_sent.length} already sent earlier; invoice send alerts: ${inv.sent.length} sent` });
-  return sendSuccess(res, s, `Payment alerts: ${s.sent.length} sent${s.failed.length ? `, ${s.failed.length} failed` : ''}${s.skipped_already_sent.length ? `, ${s.skipped_already_sent.length} already sent before` : ''} · Invoice send alerts: ${inv.sent.length} sent${inv.failed.length ? `, ${inv.failed.length} failed` : ''}${inv.closed.length ? `, ${inv.closed.length} closed` : ''}`);
+    message: `Payment alert check run by ${req.user.name}: ${s.sent.length} sent, ${s.failed.length} failed, ${s.skipped_already_sent.length} already sent earlier; invoice send alerts: ${inv.sent.length} sent; ISP invoice alerts: ${isp.sent.length} sent` });
+  return sendSuccess(res, s, `Payment alerts: ${s.sent.length} sent${s.failed.length ? `, ${s.failed.length} failed` : ''}${s.skipped_already_sent.length ? `, ${s.skipped_already_sent.length} already sent before` : ''} · Invoice send alerts: ${inv.sent.length} sent${inv.failed.length ? `, ${inv.failed.length} failed` : ''}${inv.closed.length ? `, ${inv.closed.length} closed` : ''} · ISP invoice alerts: ${isp.sent.length} sent${isp.failed.length ? `, ${isp.failed.length} failed` : ''}`);
 }));
 
 router.post('/reminders/send', requirePerm('billing.manage'), validate(Joi.object({ invoiceNumber: Joi.string().trim().max(64).required() })), ah(async (req, res) => {
@@ -125,6 +130,23 @@ router.post('/invoice-alerts/:id/done', requirePerm('billing.manage'), validate(
   const r = await invoiceSend.markDone(req.tenantId, req.params.id, req.user.id, req.body.note);
   if (!r) throw ApiError.notFound('Open invoice send alert');
   return sendSuccess(res, r, 'Marked as sent — no more reminders for this renewal');
+}));
+
+/** ISP invoice alerts: renewal invoices expected FROM the ISP (3 days before renewal, repeated every 3 days until received) */
+router.get('/isp-invoice-alerts', requirePerm('billing.view'), ah(async (req, res) => sendSuccess(res, await ispInvoice.list(req.tenantId, {
+  status: ['OPEN', 'RECEIVED', 'CLOSED'].includes(req.query.status) ? req.query.status : undefined, limit: Number(req.query.limit) || 100 }))));
+router.get('/isp-invoice-alerts/:id/emails', requirePerm('billing.view'), ah(async (req, res) => sendSuccess(res, await ispInvoice.mails(req.tenantId, req.params.id))));
+router.post('/isp-invoice-alerts/:id/received', requirePerm('billing.manage'), validate(Joi.object({
+  invoiceNumber: Joi.string().trim().allow('').max(64).default(''),
+  amount: Joi.number().min(0).max(1e10).allow(null).default(null),
+  invoiceDate: Joi.date().iso().allow(null, '').default(null),
+  note: Joi.string().trim().allow('').max(500).default('')
+})), ah(async (req, res) => {
+  const b = req.body;
+  const r = await ispInvoice.markReceived(req.tenantId, req.params.id, req.user.id, {
+    invoiceNumber: b.invoiceNumber || null, amount: b.amount, invoiceDate: b.invoiceDate ? new Date(b.invoiceDate).toISOString().slice(0, 10) : null, note: b.note });
+  if (!r) throw ApiError.notFound('Open ISP invoice alert');
+  return sendSuccess(res, r, 'Marked as received — no more reminders for this ISP renewal invoice');
 }));
 
 /* ---------------- Link Monitor: LIVE static-IP sites checked every minute, emails when down past the grace period ---------------- */
@@ -158,6 +180,10 @@ router.put('/settings', requirePerm('settings.manage'), validate(Joi.object({
   invoiceSendEnabled: Joi.boolean().default(true),
   invoiceSendDaysBefore: Joi.number().integer().min(1).max(30).default(7),
   invoiceSendRepeatDays: Joi.number().integer().min(1).max(15).default(3),
+  // ISP invoice alerts — optional, left unchanged when not sent
+  ispInvoiceEnabled: Joi.boolean(),
+  ispInvoiceDaysBefore: Joi.number().integer().min(0).max(30),
+  ispInvoiceRepeatDays: Joi.number().integer().min(1).max(15),
   // Link Monitor — optional, left unchanged when not sent
   monitorEnabled: Joi.boolean(),
   monitorEmails: Joi.string().allow('').max(2000),
@@ -182,6 +208,12 @@ router.put('/settings', requirePerm('settings.manage'), validate(Joi.object({
      ON CONFLICT (tenant_id) DO UPDATE SET reminder_emails = $2, reminders_enabled = $3, overdue_alerts_enabled = $4, reminder_days_before = $5, updated_by = $6, updated_at = NOW(),
        invoice_send_enabled = $7, invoice_send_days_before = $8, invoice_send_repeat_days = $9`,
     [req.tenantId, emails.join(', '), b.remindersEnabled, b.overdueAlertsEnabled, b.reminderDaysBefore, req.user.id, b.invoiceSendEnabled, b.invoiceSendDaysBefore, b.invoiceSendRepeatDays]);
+  if (['ispInvoiceEnabled', 'ispInvoiceDaysBefore', 'ispInvoiceRepeatDays'].some((k) => b[k] !== undefined)) {
+    await db.query(
+      `UPDATE agent_settings SET isp_invoice_enabled = COALESCE($2, isp_invoice_enabled), isp_invoice_days_before = COALESCE($3, isp_invoice_days_before),
+         isp_invoice_repeat_days = COALESCE($4, isp_invoice_repeat_days) WHERE tenant_id = $1`,
+      [req.tenantId, b.ispInvoiceEnabled ?? null, b.ispInvoiceDaysBefore ?? null, b.ispInvoiceRepeatDays ?? null]);
+  }
   const monitorTouched = ['monitorEnabled', 'monitorEmails', 'monitorGraceMinutes', 'monitorIntervalSeconds', 'monitorRepeatHours', 'monitorDefaultPorts'].some((k) => b[k] !== undefined);
   if (monitorTouched) {
     await db.query(
@@ -195,7 +227,7 @@ router.put('/settings', requirePerm('settings.manage'), validate(Joi.object({
       message: `Link Monitor settings: ${s.monitor_enabled ? 'on' : 'off'}, alert after ${s.monitor_grace_minutes} min down, check every ${s.monitor_interval_seconds} s, repeat ${s.monitor_repeat_hours ? `every ${s.monitor_repeat_hours} h` : 'off'}, ports ${s.monitor_default_ports}, recipients ${s.monitor_emails || '(same as payment alerts)'}` });
   }
   await activity.log(null, { tenantId: req.tenantId, userId: req.user.id, entityType: 'AI_AGENT', action: 'AI_SETTINGS_UPDATED',
-    message: `Payment alert settings changed: recipients ${emails.join(', ') || '(none)'}, D-${b.reminderDaysBefore}, reminders ${b.remindersEnabled ? 'on' : 'off'}, overdue alerts ${b.overdueAlertsEnabled ? 'on' : 'off'}; invoice send alerts ${b.invoiceSendEnabled ? `on (${b.invoiceSendDaysBefore} days before renewal, repeat every ${b.invoiceSendRepeatDays} days)` : 'off'}` });
+    message: `Payment alert settings changed: recipients ${emails.join(', ') || '(none)'}, D-${b.reminderDaysBefore}, reminders ${b.remindersEnabled ? 'on' : 'off'}, overdue alerts ${b.overdueAlertsEnabled ? 'on' : 'off'}; invoice send alerts ${b.invoiceSendEnabled ? `on (${b.invoiceSendDaysBefore} days before renewal, repeat every ${b.invoiceSendRepeatDays} days)` : 'off'}${b.ispInvoiceEnabled !== undefined ? `; ISP invoice alerts ${b.ispInvoiceEnabled ? `on (${b.ispInvoiceDaysBefore ?? 3} days before renewal, repeat every ${b.ispInvoiceRepeatDays ?? 3} days)` : 'off'}` : ''}` });
   return sendSuccess(res, await reminders.getSettings(req.tenantId), 'Alert settings saved');
 }));
 

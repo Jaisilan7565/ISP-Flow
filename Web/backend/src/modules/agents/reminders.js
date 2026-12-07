@@ -26,7 +26,8 @@ const OPEN = ['SUBMITTED', 'PARTIALLY_PAID'];
 const getSettings = async (tenantId) => {
   const s = await db.one('SELECT * FROM agent_settings WHERE tenant_id = $1', [tenantId]);
   return s || { tenant_id: tenantId, reminder_emails: '', reminders_enabled: true, overdue_alerts_enabled: true, reminder_days_before: 2,
-    invoice_send_enabled: true, invoice_send_days_before: 7, invoice_send_repeat_days: 3 };
+    invoice_send_enabled: true, invoice_send_days_before: 7, invoice_send_repeat_days: 3,
+    isp_invoice_enabled: true, isp_invoice_days_before: 3, isp_invoice_repeat_days: 3 };
 };
 
 const parseEmails = (s) => [...new Set(String(s || '').split(/[,;\s]+/).map((e) => e.trim().toLowerCase()).filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)))];
@@ -256,6 +257,7 @@ const scheduledRunDone = async (tenantId, agent, date) => {
 /** Today's scheduled jobs for one company, each run until it is done (see scheduledRunDone); then retry failed emails */
 const tickTenant = async (tenantId, hour) => {
   const invoiceSend = require('./invoiceSend');
+  const ispInvoice = require('./ispInvoice');
   const now = today();
   if (istHour() >= hour) {
     if (!(await scheduledRunDone(tenantId, 'PAYMENT_DUE_ALERTS', now))) {
@@ -268,10 +270,16 @@ const tickTenant = async (tenantId, hour) => {
         .catch((e) => { logger.error(`Invoice send alerts for tenant ${tenantId} failed: ${e.message}`); return null; });
       if (inv && (inv.sent.length || inv.failed.length)) logger.info(`Invoice send alerts for tenant ${tenantId}: ${inv.sent.length} sent, ${inv.failed.length} failed`);
     }
+    if (!(await scheduledRunDone(tenantId, 'ISP_INVOICE_ALERTS', now))) {
+      const isp = await ispInvoice.runIspInvoiceAlerts(tenantId, { trigger: 'SCHEDULER' })
+        .catch((e) => { logger.error(`ISP invoice alerts for tenant ${tenantId} failed: ${e.message}`); return null; });
+      if (isp && (isp.sent.length || isp.failed.length)) logger.info(`ISP invoice alerts for tenant ${tenantId}: ${isp.sent.length} sent, ${isp.failed.length} failed`);
+    }
     if (!(await scheduledRunDone(tenantId, 'INVOICE_TRACKING', now))) await runDailySummaries(tenantId, { trigger: 'SCHEDULER' });
   }
   await retryFailed(tenantId);
   await invoiceSend.retryFailed(tenantId);
+  await ispInvoice.retryFailed(tenantId);
 };
 
 /** One scheduler tick: for each active company, run today's jobs after the configured hour; retry failures */

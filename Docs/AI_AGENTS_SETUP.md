@@ -39,17 +39,17 @@ Keep the key secret: never commit it to GitHub or send it in chat. If it leaks, 
 
 Model: `claude-opus-5-5` by default (override with `ANTHROPIC_MODEL`). Each question makes a few API calls. The chat is limited to 15 questions per user per minute.
 
-## 2. Alert emails (info@superlinkit.com)
+## 2. Alert emails (info@udhithtech.com)
 
-superlinkit.com mail is hosted on GreenGeeks (cPanel). Use the `info@superlinkit.com` mailbox to send:
+Alerts are sent from the `info@udhithtech.com` mailbox. The mail server is `mail.udhithtech.com` (port 465, SSL):
 
 ```
-SMTP_HOST=mail.superlinkit.com
+SMTP_HOST=mail.udhithtech.com
 SMTP_PORT=465
 SMTP_SECURE=true
-SMTP_USER=info@superlinkit.com
+SMTP_USER=info@udhithtech.com
 SMTP_PASS=<the mailbox password from cPanel → Email Accounts>
-MAIL_FROM=SuperLink ISP CRM Automation <info@superlinkit.com>
+MAIL_FROM=SuperLink ISP CRM Automation <info@udhithtech.com>
 ```
 
 Who receives the alerts is set in **AI Agents → Settings** (company admin only). If `SMTP_HOST` is empty, emails are saved to `uploads/outbox/*.eml` and are not sent.
@@ -57,7 +57,7 @@ Who receives the alerts is set in **AI Agents → Settings** (company admin only
 ## 3. Deploy to the live server
 
 1. Merge the `feature/ai-agents` branch and push to GitHub. Jenkins builds and deploys. The database migration `013_ai_agents` runs automatically on start and only **adds** 3 tables.
-2. Add the variables above to `/opt/isp-flow/.env` on the server (migration `014_invoice_send_alerts` also runs automatically and only adds 2 tables). `PUBLIC_URL` (already set for the live CRM) is the link shown in the emails. `docker-compose.yml` already passes them to the API.
+2. Add the variables above to `/opt/isp-flow/.env` on the server (migrations `014_invoice_send_alerts` and `017_isp_invoice_alerts` also run automatically and each only adds 2 tables). `PUBLIC_URL` (already set for the live CRM) is the link shown in the emails. `docker-compose.yml` already passes them to the API.
 3. Open **AI Agents → Settings**, enter the recipients and save, then click **Run checks now** once.
 
 ## Tests
@@ -66,3 +66,7 @@ Who receives the alerts is set in **AI Agents → Settings** (company admin only
 cd Web/backend
 node --test tests/agents.test.js      # uses its own database: isp_flow_agents_test
 ```
+
+## ISP invoice alerts (renewal invoices from the ISP)
+
+Every day with the other agents, for each live site: 3 days before the renewal date the team gets an email asking whether the ISP's renewal invoice for that site has arrived. It shows the ISP, the client and site, the renewal period, the expected ISP amount (ISP link + static IP for the period, plus GST) and the date the ISP must be paid by (renewal date + the ISP's payment terms). With no update it is repeated every 3 days. It stops by itself when the ISP's bill covering the renewal is recorded under **ISPs & Vendors → the ISP → Record an ISP bill** (for that site, or for all the ISP's sites), or when someone clicks **Mark received** under **AI Agents → ISP invoice alerts**, where they can enter the ISP's invoice number, amount and date. A disconnected site closes its alert. Both numbers of days can be changed in **AI Agents → Settings**.
