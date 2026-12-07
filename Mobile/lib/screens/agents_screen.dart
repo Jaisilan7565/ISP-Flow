@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../api/api_client.dart';
 import '../state/auth_state.dart';
+import '../widgets/action_form.dart';
 import '../widgets/actions.dart';
 import '../widgets/common.dart';
 
@@ -15,6 +16,8 @@ const _agentNames = {
   'PAYMENT_TRACKING': 'Payment tracking',
   'INVOICE_SEND_ALERTS': 'Invoice send alerts',
   'INVOICE_SEND': 'Invoice send alerts',
+  'ISP_INVOICE_ALERTS': 'ISP invoice alerts',
+  'LINK_MONITOR': 'Link monitor',
 };
 
 String _agentLabel(dynamic code) {
@@ -24,8 +27,9 @@ String _agentLabel(dynamic code) {
 }
 
 /// What the daily 7 AM agents found: run status, overdue / due-soon invoices,
-/// reminder counts and open "send the invoice" alerts. Billing managers can
-/// run the reminders now and mark an invoice-send alert as done.
+/// reminder counts, open "send the invoice" alerts and ISP renewal invoices still
+/// to arrive. Billing managers can run the reminders now, mark an invoice-send
+/// alert as done and mark an ISP invoice as received.
 class AgentsScreen extends StatefulWidget {
   const AgentsScreen({super.key});
 
@@ -55,6 +59,26 @@ class _AgentsScreenState extends State<AgentsScreen> {
     }
   }
 
+  Future<void> _markIspReceived(Map a) async {
+    final api = context.read<ApiClient>();
+    final ok = await openActionForm(
+      context,
+      title: 'ISP invoice received',
+      intro: '${a['isp_name'] ?? 'ISP'} · ${a['site_code'] ?? ''} · renewal ${shortDate(a['renewal_date'])}\n'
+          'Expected ${money(a['expected_amount'])}. Saving stops the reminder emails.',
+      saveLabel: 'Mark received',
+      success: 'Marked as received',
+      fields: [
+        const FSpec('invoiceNumber', 'ISP invoice number'),
+        FSpec('amount', 'Invoice amount incl. GST (₹)', type: FType.number, initial: a['expected_amount']),
+        const FSpec('invoiceDate', 'Invoice date', type: FType.date),
+        const FSpec('note', 'Note', type: FType.multiline),
+      ],
+      submit: (body) => api.post('/agents/isp-invoice-alerts/${a['id']}/received', body),
+    );
+    if (ok && mounted) _refresh();
+  }
+
   @override
   Widget build(BuildContext context) {
     final api = context.read<ApiClient>();
@@ -69,6 +93,7 @@ class _AgentsScreenState extends State<AgentsScreen> {
         final overdue = (upcoming['overdue'] as List?) ?? [];
         final reminders = (d['reminders'] as Map?) ?? {};
         final alerts = (d['invoice_alerts_open'] as List?) ?? [];
+        final ispAlerts = (d['isp_invoice_alerts_open'] as List?) ?? [];
         final runs = (d['last_runs'] as List?) ?? [];
         final email = (d['email'] as Map?) ?? {};
         final cs = Theme.of(context).colorScheme;
@@ -124,6 +149,23 @@ class _AgentsScreenState extends State<AgentsScreen> {
                 onTap: manage ? () => _markDone(a) : null,
               ),
             if (manage && alerts.isNotEmpty) const EmptyNote('Tap an alert once the invoice is sent to stop its reminders.'),
+            SectionTitle('ISP invoices to receive', trailing: Text('${ispAlerts.length}')),
+            if (ispAlerts.isEmpty) const EmptyNote('No ISP renewal invoices waiting.'),
+            for (final a in ispAlerts.cast<Map>())
+              ListTile(
+                leading: const Icon(Icons.move_to_inbox_outlined),
+                title: Text('${a['isp_name'] ?? 'ISP'} · ${a['site_code'] ?? ''}'),
+                subtitle: Text([
+                  '${a['client_name'] ?? ''} · renews ${shortDate(a['renewal_date'])}',
+                  'Expected ${money(a['expected_amount'])} · pay ISP by ${shortDate(a['isp_pay_by'])}',
+                  '${a['emails_sent'] ?? 0} email(s) sent',
+                ].join('\n')),
+                isThreeLine: true,
+                trailing: _DaysChip(days: a['days_to_renewal']),
+                onTap: manage ? () => _markIspReceived(a) : null,
+              ),
+            if (manage && ispAlerts.isNotEmpty)
+              const EmptyNote('Tap an ISP invoice once it arrives (or record it under ISPs & Vendors) to stop its reminders.'),
           ],
         );
       },
